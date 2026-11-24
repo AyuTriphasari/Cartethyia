@@ -24,6 +24,7 @@ import {
   zcodeStartPlanTrialRule,
   traeRules,
   inceptionRules,
+  freepiRules,
 } from "./provider-rules";
 import {
   credentialRejectedRule,
@@ -346,6 +347,9 @@ const ACCOUNT_ERROR_RULES: readonly AccountErrorRule[] = [
   proxyConnectRefusalRule,
   validationRequiredRule,
   ...githubRules,
+  // Before the credential arms: an ad pause is not an auth verdict, and the
+  // generic 401/403 arm would park a healthy account for five minutes.
+  ...freepiRules,
   credentialRejectedRule,
   priceRefusalRule,
   qoderPlanGatedRule,

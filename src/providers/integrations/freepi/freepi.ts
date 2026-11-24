@@ -5,6 +5,7 @@
 // `/v1/chat/completions` and translates the OpenAI-style SSE stream into
 // canonical events.
 
+import { randomUUID } from "node:crypto";
 import type {
   CanonicalEvent,
   CanonicalRequest,
@@ -27,6 +28,7 @@ import { mapChatFinishReason } from "../shared/cli-client-kit";
 import { usageFromProvider } from "../../provider-usage";
 import { buildFreepiChatBody, parseFreepiSse, throwFreepiUpstreamError } from "./freepi-protocol";
 import { buildFreepiHeaders } from "./freepi-protocol";
+import { FreepiAdGate, isFreepiAdsRequiredError } from "./freepi-ads";
 import {
   FreepiSessionRegistry,
   freepiSessionOwner,
@@ -36,8 +38,6 @@ import {
   type FreepiSessionOwner,
 } from "./freepi-session";
 import {
-  FREEPI_AD_IMPRESSION_PATH,
-  FREEPI_AD_NEXT_PATH,
   FREEPI_BASE_URL,
   FREEPI_CHAT_PATH,
   FREEPI_PROVIDER_ID,
@@ -60,43 +60,47 @@ export class FreepiAdapter implements ProviderAdapter {
    */
   readonly #sessions = new FreepiSessionRegistry();
 
+  /**
+   * Ad gate. free-pi refuses free completions with `ads_required` until the
+   * account has *shown* an ad recently, so the gate is paid per turn rather
+   * than once per process (see freepi-ads.ts for the measurement).
+   */
+  readonly #ads: FreepiAdGate;
+
   constructor(options: FreepiAdapterOptions = {}) {
     this.provider_id = (options.providerId ?? FREEPI_PROVIDER_ID) as ProviderId;
     this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.#ads = new FreepiAdGate();
   }
 
-  /**
-   * Ensures a session id exists for this owner and that the session has
-   * registered at least one ad impression (banner + inline). The upstream
-   * refuses the chat wire with `ads_required` until a session has shown ads,
-   * so a freshly minted session pays the two ad-registration requests.
-   */
-  async #ensureSession(secret: string, owner: FreepiSessionOwner, outboundFetch: typeof fetch): Promise<string> {
-    const entry = this.#sessions.get(owner);
-    if (!entry.fresh) return entry.sessionId;
+  /** Session id for this owner; a fresh owner mints one, an existing one reuses it. */
+  #ensureSession(owner: FreepiSessionOwner): string {
+    return this.#sessions.get(owner).sessionId;
+  }
+
+  /** Shows the turn's ad and returns the token the chat wire carries. */
+  async #adToken(
+    secret: string,
+    owner: FreepiSessionOwner,
+    sessionId: string,
+    turnId: string,
+    outboundFetch: typeof fetch,
+    force = false,
+  ): Promise<string | undefined> {
     try {
-      for (const slot of ["banner", "inline"] as const) {
-        const next = await outboundFetch(new URL(`${FREEPI_AD_NEXT_PATH}?slot=${slot}`, FREEPI_BASE_URL), {
-          method: "GET",
-          headers: buildFreepiHeaders(secret, false, entry.sessionId),
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (!next.ok || next.status === 204) continue;
-        const ad = (await next.json()) as Record<string, unknown>;
-        const adId = ad["ad_id"];
-        const clickToken = ad["click_token"];
-        if (typeof adId !== "string" || typeof clickToken !== "string") continue;
-        await outboundFetch(new URL(FREEPI_AD_IMPRESSION_PATH, FREEPI_BASE_URL), {
-          method: "POST",
-          headers: buildFreepiHeaders(secret, false, entry.sessionId),
-          body: JSON.stringify({ ad_id: adId, click_token: clickToken, imp_fired: true }),
-          signal: AbortSignal.timeout(15_000),
-        });
-      }
+      return await this.#ads.ensure({
+        key: owner.key,
+        jwt: secret,
+        sessionId,
+        turnId,
+        fetch: outboundFetch,
+        force,
+      });
     } catch {
-      // The ad surface is best-effort; chat may still work or fail upstream.
+      // The ad surface is best-effort: the upstream is the only authority on
+      // whether the gate is satisfied, and a failed ad must not fail the turn.
+      return undefined;
     }
-    return entry.sessionId;
   }
 
   async *dispatch(
@@ -114,20 +118,28 @@ export class FreepiAdapter implements ProviderAdapter {
     const owner = freepiSessionOwner({ secret, context, request, modelId });
     const url = `${FREEPI_BASE_URL}${FREEPI_CHAT_PATH}`;
 
-    // Two attempts at most: a connection-bound refusal rotates the session and
+    // Up to three attempts: a connection-bound refusal rotates the session and
     // rebases the transcript (dropping native tool_call ids the fresh session
-    // never saw) before one retry. Anything after that is terminal.
+    // never saw); an ad-gate refusal shows a fresh ad and replays the same turn.
+    // Each of those may happen once; anything after that is terminal.
     let activeRequest = request;
     let activeOwner = owner;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const sessionId = await this.#ensureSession(secret, activeOwner, outboundFetch);
+    let rotatedForOwnership = false;
+    let retriedForAds = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const sessionId = this.#ensureSession(activeOwner);
+      const turnId = randomUUID();
       const body = buildFreepiChatBody(modelId, activeRequest, candidate.output_limit ?? undefined);
       const lifecycle = createUpstreamDeadlineLifecycle(context);
       let events: CanonicalEvent[] = [];
       try {
+        const adToken = await this.#adToken(secret, activeOwner, sessionId, turnId, outboundFetch, retriedForAds);
         const response = await outboundFetch(url, {
           method: "POST",
-          headers: buildFreepiHeaders(secret, true, sessionId),
+          headers: buildFreepiHeaders(secret, true, sessionId, {
+            turnId,
+            ...(adToken === undefined ? {} : { adToken }),
+          }),
           body: JSON.stringify(body),
           signal: lifecycle.signal,
         });
@@ -152,14 +164,24 @@ export class FreepiAdapter implements ProviderAdapter {
       } catch (err: unknown) {
         const abortError = abortGatewayError(lifecycle, err, context.abort_signal);
         if (abortError) throw abortError;
-        if (attempt === 0 && isFreepiSessionOwnershipError(err)) {
+        if (!rotatedForOwnership && isFreepiSessionOwnershipError(err)) {
           const rebased = rebaseFreepiRequest(request);
           // A fresh affinity = a fresh session by construction. The old
           // owner's session is dropped so it can never be reused by a later
           // turn that still carries the stale tool_call ids.
           this.#sessions.rotate(owner);
+          this.#ads.forget(owner.key);
           activeRequest = rebased;
           activeOwner = withFreshFreepiAffinity(owner);
+          rotatedForOwnership = true;
+          lifecycle.release();
+          continue;
+        }
+        if (!retriedForAds && isFreepiAdsRequiredError(err)) {
+          // The account's ad window lapsed (or the last impression was never
+          // counted). Show one now — bypassing the reuse window — and replay
+          // the same turn on the same session.
+          retriedForAds = true;
           lifecycle.release();
           continue;
         }

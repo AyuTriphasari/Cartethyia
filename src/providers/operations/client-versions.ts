@@ -321,9 +321,9 @@ export const VERSION_SOURCES = {
   freepi: {
     key: "freepi",
     // The free-pi CLI version — the `x-client-version` the gateway reports.
-    // Fallback = the current npm latest (0.6.21 as of 2026-11-14); a cold
+    // Fallback = the current npm latest (0.6.27 as of 2026-11-23); a cold
     // process sends it until the monitor's first successful discovery.
-    fallback: "0.6.21",
+    fallback: "0.6.27",
     sources: [{ url: "https://registry.npmjs.org/free-pi-cli/latest" }],
   },
   clixad: {

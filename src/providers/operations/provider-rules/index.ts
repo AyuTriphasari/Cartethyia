@@ -10,6 +10,8 @@ export { githubRules } from "./github";
 
 export { inceptionRules } from "./inception";
 
+export { FREEPI_ADS_REQUIRED_COOLDOWN_MS, freepiRules } from "./freepi";
+
 export { qoderPlanGatedRule, qoderModelQuotaRule } from "./qoder";
 
 export {

@@ -16,6 +16,20 @@ export const FREEPI_CHAT_PATH = "/v1/chat/completions";
 export const FREEPI_AD_NEXT_PATH = "/ads/next";
 export const FREEPI_AD_IMPRESSION_PATH = "/ads/impression";
 
+/**
+ * How long one shown ad keeps the account's free lane open before the gate
+ * asks for another. The client renders a banner per user turn, so anything
+ * short of a turn is faithful; the window only exists to stop a burst of
+ * turns from spending one ad request each.
+ */
+export const FREEPI_AD_IMPRESSION_TTL_MS = 120_000;
+
+/** Header carrying the rendered ad's `click_token` (free-pi-cli 0.6.27+). */
+export const FREEPI_AD_TOKEN_HEADER = "x-freepi-ad-token";
+
+/** Header correlating one turn's ad with the completion it pays for. */
+export const FREEPI_TURN_HEADER = "x-turn-id";
+
 /** Consent version shipped in 0.6.14. */
 export const FREEPI_CONSENT_VERSION = "4";
 

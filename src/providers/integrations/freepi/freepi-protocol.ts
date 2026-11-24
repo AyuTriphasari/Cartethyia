@@ -12,6 +12,7 @@
 import type { CanonicalRequest, ContentPart } from "../../../protocol/canonical-model";
 import { getFreepiVersion } from "../../operations/client-versions";
 import { upstreamGatewayError } from "../shared/cli-client-kit";
+import { FREEPI_AD_TOKEN_HEADER, FREEPI_TURN_HEADER } from "./freepi-realm";
 
 /** Upstream chat body (OpenAI-completions shape). */
 export interface FreepiChatBody {
@@ -278,8 +279,21 @@ export function throwFreepiUpstreamError(code: unknown, message: unknown): never
 // CLI version) on the chat wire, and uses `application/json`. There is no
 // device fingerprint — the JWT is the whole identity.
 
+/** Extra per-request wire identity the client carries. */
+export interface FreepiHeaderOptions {
+  /** Turn id: the client stamps one per turn on `/ads/next` and the chat. */
+  readonly turnId?: string;
+  /** `click_token` of the ad rendered for this turn. */
+  readonly adToken?: string;
+}
+
 /** Builds the header set for one free-pi request. */
-export function buildFreepiHeaders(jwt: string, stream = false, sessionId?: string): Record<string, string> {
+export function buildFreepiHeaders(
+  jwt: string,
+  stream = false,
+  sessionId?: string,
+  options: FreepiHeaderOptions = {},
+): Record<string, string> {
   const headers: Record<string, string> = {
     authorization: `Bearer ${jwt}`,
     "content-type": "application/json",
@@ -288,6 +302,12 @@ export function buildFreepiHeaders(jwt: string, stream = false, sessionId?: stri
   };
   if (sessionId !== undefined && sessionId.length > 0) {
     headers["x-session-id"] = sessionId;
+  }
+  if (options.turnId !== undefined && options.turnId.length > 0) {
+    headers[FREEPI_TURN_HEADER] = options.turnId;
+  }
+  if (options.adToken !== undefined && options.adToken.length > 0) {
+    headers[FREEPI_AD_TOKEN_HEADER] = options.adToken;
   }
   return headers;
 }
