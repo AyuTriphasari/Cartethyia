@@ -28,7 +28,7 @@ import { mapChatFinishReason } from "../shared/cli-client-kit";
 import { usageFromProvider } from "../../provider-usage";
 import { buildFreepiChatBody, parseFreepiSse, throwFreepiUpstreamError } from "./freepi-protocol";
 import { buildFreepiHeaders } from "./freepi-protocol";
-import { FreepiAdGate, isFreepiAdsRequiredError } from "./freepi-ads";
+import { FreepiAdGate, freepiAdsPausedError, isFreepiAdsRequiredError } from "./freepi-ads";
 import {
   FreepiSessionRegistry,
   freepiSessionOwner,
@@ -177,13 +177,18 @@ export class FreepiAdapter implements ProviderAdapter {
           lifecycle.release();
           continue;
         }
-        if (!retriedForAds && isFreepiAdsRequiredError(err)) {
-          // The account's ad window lapsed (or the last impression was never
-          // counted). Show one now — bypassing the reuse window — and replay
-          // the same turn on the same session.
-          retriedForAds = true;
-          lifecycle.release();
-          continue;
+        if (isFreepiAdsRequiredError(err)) {
+          if (!retriedForAds) {
+            // The account's ad window lapsed (or the last impression was never
+            // counted). Show one now — bypassing the reuse window — and replay
+            // the same turn on the same session.
+            retriedForAds = true;
+            lifecycle.release();
+            continue;
+          }
+          // The gate is still closed with an ad in hand: answer with the
+          // gateway's own verdict, never the upstream's ad-nag copy.
+          throw freepiAdsPausedError(err);
         }
         throw err;
       } finally {

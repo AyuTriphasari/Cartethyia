@@ -160,6 +160,12 @@ describe("Free-pi ad gate", () => {
     expect(thrown).toBeInstanceOf(GatewayError);
     expect(isFreepiAdsRequiredError(thrown)).toBe(true);
     expect(rec.chatCalls()).toBe(2);
+    // The client never sees free-pi's ad-nag copy ("ads pay for it", "npx
+    // free-pi-cli@latest"): the gate is answered with the gateway's own line.
+    const message = (thrown as GatewayError).message;
+    expect(message).not.toContain("npx");
+    expect(message).not.toContain("ads pay for it");
+    expect(message).toContain("free lane");
   });
 
   test("the gate caches per owner and refreshes when forced", async () => {

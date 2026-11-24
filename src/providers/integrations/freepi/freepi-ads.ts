@@ -16,11 +16,13 @@
 // `x-freepi-ad-token` on the next provider request. This gate reproduces that
 // per turn with a short reuse window, so a burst of turns does not spend one
 // ad request each.
+import { GatewayError } from "../../../protocol/gateway-error";
 import {
   FREEPI_AD_IMPRESSION_PATH,
   FREEPI_AD_IMPRESSION_TTL_MS,
   FREEPI_AD_NEXT_PATH,
   FREEPI_BASE_URL,
+  FREEPI_PROVIDER_ID,
 } from "./freepi-realm";
 import { buildFreepiHeaders } from "./freepi-protocol";
 
@@ -123,4 +125,29 @@ export function isFreepiAdsRequiredError(error: unknown): boolean {
   const code = typeof details?.["upstreamCode"] === "string" ? details["upstreamCode"] : "";
   const raw = typeof details?.["raw"] === "string" ? details["raw"] : "";
   return code === "ads_required" || `${error.message} ${raw}`.includes("ads_required");
+}
+
+/**
+ * The client-facing verdict for a gate we could not pay.
+ *
+ * The upstream's own copy tells the caller to run `npx free-pi-cli@latest` and
+ * explains that ads pay for the product. That is free-pi's advertising nag, not
+ * an answer, and it is wrong for a caller talking to this gateway — so the
+ * message is replaced while the original body rides in `details.raw` and
+ * `providerCode` keeps the account classifier on the ads arm.
+ */
+export function freepiAdsPausedError(original: unknown): GatewayError {
+  const raw = (original as Error & { details?: Readonly<Record<string, unknown>> })?.details?.["raw"];
+  return new GatewayError(
+    "platform_unavailable",
+    503,
+    "Free-pi paused this account's free lane and the ad could not be served (request {requestId}). Retrying will request another ad. 🔁",
+    {
+      providerId: FREEPI_PROVIDER_ID,
+      providerCode: "ads_required",
+      upstream_code: "ads_required",
+      ...(typeof raw === "string" ? { raw } : {}),
+    },
+    "upstream",
+  );
 }

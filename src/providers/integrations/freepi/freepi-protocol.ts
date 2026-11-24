@@ -258,6 +258,20 @@ export function throwFreepiUpstreamError(code: unknown, message: unknown): never
   if (codeStr === "model_at_capacity" || codeStr === "model_unavailable") {
     throw upstream("platform_unavailable", 503, `${msg} (request {requestId}). Upstream has this model hard-down right now. 🔄`);
   }
+  // The ad gate: free-pi paused free completions because the account has not
+  // served an ad recently. The upstream's own copy tells the caller to run
+  // `npx free-pi-cli@latest`, which is neither true (we are not that CLI) nor
+  // useful, and it is free-pi's advertising nag rather than an answer — so the
+  // client gets a neutral line and the original body rides in `raw` for the
+  // operator. `providerCode` keeps the classifier on the ads arm.
+  if (codeStr === "ads_required") {
+    throw upstream(
+      "platform_unavailable",
+      503,
+      "Free-pi paused this account's free lane and the ad could not be served (request {requestId}). Retrying will request another ad. 🔁",
+      { providerCode: "ads_required", raw: JSON.stringify({ code: codeStr, message: msg }) },
+    );
+  }
   if (codeStr === "upstream_error") {
     throw upstream("platform_unavailable", 502, `${msg} (request {requestId}). The upstream model host errored. 🌙`);
   }
