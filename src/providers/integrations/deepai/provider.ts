@@ -41,6 +41,16 @@ export const DEEPAI_SPEC: ApiKeyProviderSpec = {
   prePayload: (payload) => {
     chunkDeepAIChatMessages(payload);
   },
+  // F-22: DeepAI's *buffered* chat path is capped at a few seconds of
+  // generation — a non-trivial prompt answers `HTTP 408 {"type":"call_timeout",
+  // "message":"This call reached its time limit."}` in ~6s (measured live
+  // 2026-11-24: 9k-token prompt with max_tokens 300 AND 1400 both 408, while the
+  // identical prompt on the stream path returned 200 in 33s). The gateway was
+  // passing `stream:false` straight through for buffered callers, so every
+  // non-trivial buffered request failed, and the router burned ~6s per account
+  // rotating through the pool before surfacing the 408. Always stream upstream
+  // and let the transport aggregate for a buffered caller.
+  requires_upstream_stream: true,
   buildExtraHeaders: async (context: ProviderDispatchContext) => {
     const secret = context.credential.secret;
     const apiKey = secret === undefined || secret.length === 0 ? "" : new TextDecoder().decode(secret);

@@ -72,6 +72,15 @@ export interface ApiKeyProviderSpec {
   readonly promptCache?: boolean;
   /** Chat wire field used for the maximum completion token limit. */
   readonly chatTokenLimitField?: "max_tokens" | "max_completion_tokens";
+  /**
+   * The upstream only serves *streams* well: force `stream: true` on every
+   * dispatch and let the transport aggregate for a buffered caller.
+   *
+   * DeepAI's buffered chat path is capped at a few seconds of generation
+   * (`HTTP 408 {"type":"call_timeout"}`), so a buffered caller's non-trivial
+   * prompt can never succeed there while the identical prompt streams fine.
+   */
+  readonly requires_upstream_stream?: boolean;
   /** Canonical request hook, applied before wire translation. Use for
    * provider-side request contracts (e.g. OpenCode Free's agent tool
    * fingerprint) so every wire codec serializes the same canonical input.
@@ -104,6 +113,7 @@ export function createApiKeyAdapter(
       ...(spec.chatTokenLimitField === undefined
         ? {}
         : { chat_token_limit_field: spec.chatTokenLimitField }),
+      ...(spec.requires_upstream_stream === true ? { requires_upstream_stream: true } : {}),
       ...(spec.prepareRequest ? { prepareRequest: spec.prepareRequest } : {}),
       ...(spec.prePayload ? { prePayload: spec.prePayload } : {}),
       ...(fetchImpl ? { fetchImpl } : {}),

@@ -270,6 +270,36 @@ describe("DeepAI adapter dispatch", () => {
     expect(headers?.["authorization"]).toBeUndefined();
   });
 
+  /**
+   * DeepAI's buffered chat path answers `408 {"type":"call_timeout"}` after a
+   * few seconds of generation, while the identical prompt streams fine
+   * (measured live 2026-11-24: 9k-token prompt, max_tokens 300 and 1400 both
+   * 408 buffered; 200 in 33s streamed). A buffered caller therefore has to be
+   * carried on the stream wire, with the transport aggregating the answer.
+   */
+  test("a buffered caller is still sent to the upstream as a stream", async () => {
+    let capturedBody = "";
+    const fetcher = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = typeof init?.body === "string" ? init.body : "";
+      const frames = [
+        { id: "gen_s", object: "chat.completion.chunk", model: "z-ai/glm-5.3-flash", choices: [{ index: 0, delta: { content: "PO" }, finish_reason: null }] },
+        { id: "gen_s", object: "chat.completion.chunk", model: "z-ai/glm-5.3-flash", choices: [{ index: 0, delta: { content: "NG" }, finish_reason: "stop" }] },
+      ]
+        .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+        .join("") + "data: [DONE]\n\n";
+      return new Response(frames, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as unknown as ValidatedOutboundFetch;
+
+    const adapter = createApiKeyAdapter(DEEPAI_SPEC);
+    let text = "";
+    for await (const event of adapter.dispatch(request(), TARGET, context(fetcher))) {
+      if (event.type === "content_delta" && event.content.kind === "text") text += event.content.text;
+    }
+
+    expect((JSON.parse(capturedBody) as { stream?: boolean }).stream).toBe(true);
+    expect(text).toBe("PONG");
+  });
+
   test("splits oversized message contents under the per-message ceiling", async () => {
     let capturedBody = "";
     const fetcher = (async (_input: RequestInfo | URL, init?: RequestInit) => {
