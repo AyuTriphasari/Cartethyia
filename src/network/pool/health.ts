@@ -24,7 +24,7 @@ import { healthEvents, networkPools } from "../../persistence/schema";
 import { GatewayError } from "../../protocol/gateway-error";
 import { metrics } from "../../observability/metrics";
 import { log } from "../../observability/logger";
-import { resolvePoolProviderRateLimitCooldownMs, resolvePoolCooldownMs } from "../../config/cooldowns";
+import { resolvePoolProviderRateLimitCooldownMs, resolvePoolCooldownMs, resolvePoolSoftFaultStrikes } from "../../config/cooldowns";
 import type { NetworkPoolSelector } from "./selector";
 import { appendPoolProviderEgressAuditRow, dropProviderCooldownMarker, pruneExpiredProviderCooldownMarkers, upsertProviderCooldownMarker } from "./cooldown-store";
 import { drainPoolByteDelta } from "./accounting";
@@ -241,31 +241,49 @@ function publishPoolHealth(snapshot: PoolHealthSnapshot): void {
 }
 
 /**
- * Which fault one failed pool-bound attempt blames on the pool.
+ * Faults a pool-bound attempt may blame on the pool, split by what they prove.
  *
- * The `origin` gate keeps upstream *conditions* (a verdict the upstream
- * expressed — a refusal, a content policy) from degrading the pool. It must
- * not swallow `transport_unavailable`, though: a raw socket drop closes OUR
- * socket, and when a pool carried the attempt our TCP peer is the proxy —
- * the upstream's close is only relayed through it. Blaming "upstream" there
- * is how a dead proxy stayed `active` in rotation and every request looped
- * back onto it (live 2026-11-17: one dead pool rode every dispatch,
- * `recordPoolDispatchOutcome` early-returned each time, and only the pool
- * row's status was ever asked). The state machine's own model absorbs the
- * ambiguity: one strike parks the pool, the cooldown sweep brings it back,
- * and one completed dispatch clears it — a genuinely dead proxy stays parked
- * while a transient upstream reset heals within the request's own retry.
+ * **Hard** — the proxy's own socket never came up, or the peer refused the
+ * tunnel. Nothing upstream was reached, so the pool is the only possible owner
+ * and one strike is enough to park it.
+ *
+ * **Soft** — the transport died or stalled *after* the upstream was reached.
+ * A dead proxy can produce this, but so can the upstream closing an idle
+ * socket, a slow model, or a far-side blip. Parking on the first one is how a
+ * fleet-wide 503 happened (live 2026-11-26): every pool took one soft fault
+ * within the same few minutes, all of them flipped to `cooldown`, and every
+ * request answered 503 `proxy_pool_cooldown` until an operator recovered the
+ * pools by hand. The soft class therefore does not park by default; it only
+ * counts, and parks at `CARTETHYIA_POOL_SOFT_FAULT_STRIKES` consecutive strikes
+ * with no success in between (default 0 = never).
+ *
+ * The `origin` gate keeps upstream *verdicts* (a refusal, a content policy)
+ * from degrading the pool at all: those rode a working transport, so they say
+ * nothing about the proxy. A raw socket drop is different — when a pool carried
+ * the attempt our TCP peer is the proxy, and the upstream's close is only
+ * relayed through it — which is why a soft fault still counts from `upstream`.
  */
-function poolFaultCategory(error: unknown, origin: string | undefined): string | undefined {
+const HARD_POOL_FAULT_CODES: readonly string[] = [
+  "proxy_unreachable",
+  "tunnel_setup_failed",
+  "proxy_auth_required",
+  "tls_rejected",
+];
+const SOFT_POOL_FAULT_CODES: readonly string[] = ["transport_unavailable", "deadline_exceeded"];
+
+type PoolFault = { readonly category: string; readonly soft: boolean };
+
+function poolFault(error: unknown, origin: string | undefined): PoolFault | undefined {
   const code =
     error && typeof error === "object" && "code" in error && typeof error.code === "string"
       ? error.code
       : "";
   if (origin === "upstream") {
-    return code === "transport_unavailable" ? code : undefined;
+    return SOFT_POOL_FAULT_CODES.includes(code) ? { category: code, soft: true } : undefined;
   }
-  if (["proxy_unreachable", "tunnel_setup_failed", "proxy_auth_required", "tls_rejected", "transport_unavailable", "deadline_exceeded"].includes(code)) return code;
-  if (origin === "network") return "proxy_unreachable";
+  if (HARD_POOL_FAULT_CODES.includes(code)) return { category: code, soft: false };
+  if (SOFT_POOL_FAULT_CODES.includes(code)) return { category: code, soft: true };
+  if (origin === "network") return { category: "proxy_unreachable", soft: false };
   return undefined;
 }
 
@@ -288,7 +306,7 @@ export async function recordPoolDispatchOutcome(
     readonly snapshotInvalidator?: { invalidate(): unknown };
   },
 ): Promise<void> {
-  const category = input.succeeded ? undefined : poolFaultCategory(input.error, input.errorOrigin);
+  const fault = input.succeeded ? undefined : poolFault(input.error, input.errorOrigin);
   // Metered bytes are banked even when health is untouched: an upstream-origin
   // failure still carried traffic through the pool, and the quota bar must
   // count it. Drained here so the high-water mark advances exactly once per
@@ -301,10 +319,27 @@ export async function recordPoolDispatchOutcome(
         bytesReceivedTotal: sql`${networkPools.bytesReceivedTotal} + ${delta.received}`,
       }
     : {};
-  if (!input.succeeded && category === undefined) {
+  if (!input.succeeded && fault === undefined) {
     if (hasDelta) {
       await db.update(networkPools).set(bankedTotals).where(eq(networkPools.id, poolId));
     }
+    return;
+  }
+  // A soft fault records what happened without touching the pool's state: it
+  // must not park the pool (see `poolFault`), but the console still needs to
+  // show the last thing the egress saw. The `consecutiveFailures` counter stays
+  // put so an unrelated hard fault still parks on its own first strike.
+  const softStrikes = resolvePoolSoftFaultStrikes();
+  if (!input.succeeded && fault !== undefined && fault.soft && softStrikes === 0) {
+    await db
+      .update(networkPools)
+      .set({
+        ...bankedTotals,
+        lastError: `Proxy transport failed (${fault.category})`,
+        lastErrorCategory: fault.category,
+        lastErrorAt: new Date(),
+      })
+      .where(eq(networkPools.id, poolId));
     return;
   }
   const rows = await db.select().from(networkPools).where(eq(networkPools.id, poolId)).limit(1);
@@ -337,12 +372,16 @@ export async function recordPoolDispatchOutcome(
     }
   } else {
     failures += 1;
-    // Every failed probe parks the pool: a pool that cannot carry traffic is
-    // unusable either way, and the old "degraded until the third failure" tier
-    // only meant routing and the console disagreed about whether it was up.
-    status = "cooldown";
-    cooldownUntil = new Date(now.getTime() + POOL_COOLDOWN_MS());
-    lastErrorCategory = category ?? "proxy_unreachable";
+    // A hard fault parks on the first strike: the proxy's socket never came up,
+    // so it cannot carry traffic at all. A soft fault only parks once it has
+    // repeated `softStrikes` times without a success in between — a single
+    // socket drop says as much about the far side as about the proxy.
+    const parks = fault === undefined ? true : !fault.soft || failures >= softStrikes;
+    if (parks) {
+      status = "cooldown";
+      cooldownUntil = new Date(now.getTime() + POOL_COOLDOWN_MS());
+    }
+    lastErrorCategory = fault?.category ?? "proxy_unreachable";
     lastError = `Proxy transport failed (${lastErrorCategory})`;
     lastErrorAt = now;
   }
@@ -375,7 +414,7 @@ export async function recordPoolDispatchOutcome(
       fromStatus,
       toStatus: status,
       reason: input.succeeded ? "Proxy dispatch succeeded — pool recovered" : (lastError ?? ""),
-      errorCategory: input.succeeded ? null : (category ?? null),
+      errorCategory: input.succeeded ? null : (fault?.category ?? null),
       // The pool's own cooldown deadline is when the state releases, so the log
       // shows a countdown; a recovery releases immediately.
       createdAt: now,

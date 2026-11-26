@@ -423,15 +423,14 @@ describe("dispatch success clears the provider cooldown marker", () => {
   });
 });
 
-describe("a pool-carried socket drop degrades the pool", () => {
-  test("transport_unavailable with upstream origin parks the pool (dead-proxy loop regression)", async () => {
-    // Telemetry 46a6d160 (2026-11-17): a dead proxy rode every dispatch while
-    // `poolFaultCategory` early-returned on origin "upstream", so the pool
-    // stayed `active` and routing kept looping back onto it. The socket that
-    // died is the pool's own — the shape below is exactly what
-    // `normalizeEscapeError` produces for a raw socket drop on a proxied
-    // attempt — and the state machine's strike model is what absorbs the
-    // remaining ambiguity (park now, sweep later, clear on success).
+describe("a pool-carried socket drop does not park the pool", () => {
+  test("transport_unavailable with upstream origin records the fault but leaves the pool active", async () => {
+    // Live 2026-11-26: every pool took one `transport_unavailable` inside the
+    // same few minutes, each flipped to `cooldown` on that single strike, and
+    // every request answered 503 `proxy_pool_cooldown` until the operator
+    // recovered the pools by hand. A socket drop after the upstream was reached
+    // is evidence about the far side as much as about the proxy, so it must be
+    // observable without being fatal to the egress.
     const { db, close } = await bootedSqlite();
     try {
       const poolId = randomUUID();
@@ -458,11 +457,101 @@ describe("a pool-carried socket drop degrades the pool", () => {
           cooldownUntil: networkPools.cooldownUntil,
         })
         .from(networkPools);
+      expect(row?.status).toBe("active");
+      expect(row?.consecutiveFailures).toBe(0);
+      expect(row?.lastErrorCategory).toBe("transport_unavailable");
+      expect(row?.cooldownUntil).toBeNull();
+    } finally {
+      close();
+    }
+  });
+
+  test("deadline_exceeded does not park the pool either", async () => {
+    // A slow model hitting the gateway's own deadline says nothing about the
+    // proxy. Parking on it took the pool out of rotation for a fault the pool
+    // did not cause.
+    const { db, close } = await bootedSqlite();
+    try {
+      const poolId = randomUUID();
+      await insertPool(db, poolId);
+
+      await recordPoolDispatchOutcome(db, poolId, {
+        succeeded: false,
+        error: new GatewayError("deadline_exceeded", 504, "Request deadline exceeded"),
+      });
+
+      const [row] = await db
+        .select({ status: networkPools.status, lastErrorCategory: networkPools.lastErrorCategory })
+        .from(networkPools);
+      expect(row?.status).toBe("active");
+      expect(row?.lastErrorCategory).toBe("deadline_exceeded");
+    } finally {
+      close();
+    }
+  });
+
+  test("a hard dial fault still parks on the first strike", async () => {
+    // The half that must keep working: the proxy's own socket never came up, so
+    // nothing upstream was reached and the pool is the only possible owner.
+    const { db, close } = await bootedSqlite();
+    try {
+      const poolId = randomUUID();
+      await insertPool(db, poolId);
+
+      await recordPoolDispatchOutcome(db, poolId, {
+        succeeded: false,
+        error: new GatewayError("proxy_unreachable", 502, "ECONNREFUSED 10.0.0.1:8080"),
+        errorOrigin: "network",
+      });
+
+      const [row] = await db
+        .select({
+          status: networkPools.status,
+          consecutiveFailures: networkPools.consecutiveFailures,
+          lastErrorCategory: networkPools.lastErrorCategory,
+        })
+        .from(networkPools);
       expect(row?.status).toBe("cooldown");
       expect(row?.consecutiveFailures).toBe(1);
-      expect(row?.lastErrorCategory).toBe("transport_unavailable");
-      expect(row?.cooldownUntil).not.toBeNull();
+      expect(row?.lastErrorCategory).toBe("proxy_unreachable");
     } finally {
+      close();
+    }
+  });
+
+  test("soft faults park only once the configured strike count is reached", async () => {
+    // The knob that lets an operator opt back into parking a genuinely dead
+    // proxy without restoring "one blip = outage".
+    process.env.CARTETHYIA_POOL_SOFT_FAULT_STRIKES = "3";
+    resetCooldownCacheForTests();
+    const { db, close } = await bootedSqlite();
+    try {
+      const poolId = randomUUID();
+      await insertPool(db, poolId);
+      const drop = () =>
+        recordPoolDispatchOutcome(db, poolId, {
+          succeeded: false,
+          error: new GatewayError("transport_unavailable", 502, "socket closed"),
+          errorOrigin: "upstream",
+        });
+
+      await drop();
+      await drop();
+      let [row] = await db
+        .select({ status: networkPools.status, consecutiveFailures: networkPools.consecutiveFailures })
+        .from(networkPools);
+      expect(row?.status).toBe("active");
+      expect(row?.consecutiveFailures).toBe(2);
+
+      await drop();
+      [row] = await db
+        .select({ status: networkPools.status, consecutiveFailures: networkPools.consecutiveFailures })
+        .from(networkPools);
+      expect(row?.status).toBe("cooldown");
+      expect(row?.consecutiveFailures).toBe(3);
+    } finally {
+      delete process.env.CARTETHYIA_POOL_SOFT_FAULT_STRIKES;
+      resetCooldownCacheForTests();
       close();
     }
   });

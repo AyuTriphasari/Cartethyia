@@ -339,6 +339,17 @@ export const CONFIG_SPEC = {
   CARTETHYIA_ACCOUNT_COOLDOWN_ESCALATION_MAX_MS: { kind: "int", default: 3_600_000, min: 0, max: 86_400_000 },
   CARTETHYIA_POOL_COOLDOWN_MS: { kind: "int", default: 120_000, min: 0, max: 86_400_000 },
   /**
+   * Consecutive soft transport faults (socket drop / deadline) a pool may take
+   * before it is parked. `0` (default) never parks on them.
+   *
+   * Soft faults say "the transport died after we reached the upstream" — a
+   * dead proxy can cause that, but so can an upstream closing an idle socket, a
+   * slow model, or a far-side blip. Parking on the first one parked every pool
+   * at once and answered 503 `proxy_pool_cooldown` to everything. Set to N to
+   * park only after N consecutive soft faults with no success in between.
+   */
+  CARTETHYIA_POOL_SOFT_FAULT_STRIKES: { kind: "int", default: 0, min: 0, max: 100 },
+  /**
    * A provider-scoped egress cooldown (a 429 the pool itself earned) when the
    * upstream named no window. Default 1h: an egress that exhausted a
    * request-counted allowance stays refused long past minute 15, and a short

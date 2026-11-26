@@ -106,6 +106,21 @@ export function resolvePoolCooldownMs(): number {
 }
 
 /**
+ * Consecutive soft transport faults before a pool is parked (default 0 = never).
+ *
+ * See `CARTETHYIA_POOL_SOFT_FAULT_STRIKES`: a `transport_unavailable` or
+ * `deadline_exceeded` fault is evidence about the far side of the tunnel as
+ * much as about the proxy, and parking on the first one is how a fleet-wide
+ * 503 happens.
+ */
+export function resolvePoolSoftFaultStrikes(): number {
+  return cachedCooldownMs(
+    "CARTETHYIA_POOL_SOFT_FAULT_STRIKES",
+    CONFIG_SPEC.CARTETHYIA_POOL_SOFT_FAULT_STRIKES,
+  );
+}
+
+/**
  * Backoff for an auth rejection that names no revocation (default 5m).
  *
  * A bare `401`/`403` is weak evidence: it covers clock skew, a key rotated
