@@ -928,6 +928,34 @@ describe("classifyUpstreamFailure", () => {
     expect(policy.origin).toBe("upstream");
   });
 
+  test("an upstream 404 is retryable so a combo walks to its next member", () => {
+    // A provider that does not serve the requested model answers 404 for its
+    // own route. Treating that as terminal returned the first member's raw
+    // error to the client and never dialled the sibling that serves it.
+    for (const code of ["upstream_not_found", "model_not_found", "not_found"] as const) {
+      const policy = classifyUpstreamFailure(new GatewayError(code, 404, "m", {}, "upstream"));
+      expect(policy.retryable).toBe(true);
+      // Failover only: a 404 says nothing about the account's health, so the
+      // account must not be cooled on it.
+      expect(policy.mutatesAccount).toBe(false);
+    }
+  });
+
+  test("an upstream 422 is retryable so a combo walks to its next member", () => {
+    // Live case: inferhub answers 422 `no_provider_under_bid` when the caller's
+    // price cap excludes every provider THAT seller can reach. The request is
+    // well-formed — the verdict belongs to the route — so a sibling candidate
+    // with a different price book must be tried instead of returning a hard
+    // 422 to the buyer on the first attempt (33/33 rows on 2026-12-01 were
+    // single-attempt failures with healthy candidates left).
+    const policy = classifyUpstreamFailure(
+      new GatewayError("upstream_unprocessable", 422, "no provider under bid", {}, "upstream"),
+    );
+    expect(policy.retryable).toBe(true);
+    // A price-cap refusal is not a credential verdict: the account stays active.
+    expect(policy.mutatesAccount).toBe(false);
+  });
+
   test("marks each code on the retry list retryable even at a non-retryable status", () => {
     // Status 400 is not retryable on its own, so a true result here can only
     // come from the code list. This is the list that decides whether the

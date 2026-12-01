@@ -77,6 +77,22 @@ export function classifyUpstreamFailure(error: unknown): UpstreamFailurePolicy {
   const retryableByStatus =
     statusCode === 401 ||
     statusCode === 403 ||
+    // 404 from an upstream is a per-route verdict, not a verdict on the request:
+    // the model/endpoint exists in the catalog but this provider does not serve
+    // it (or answers a bare `not_found`). Returning it to the client ends the
+    // request at the first combo member even when the next one serves the model
+    // — so it must fail over like any other provider-scoped refusal.
+    statusCode === 404 ||
+    // 422 is the same shape of verdict: the upstream accepted the request and
+    // rejected it for ITS route, not for the request as written. The live case
+    // is inferhub answering `no_provider_under_bid` / `price_cap_unmet` — the
+    // caller's price cap excluded every provider *that seller* could reach, so
+    // a sibling candidate with a different price book can still serve it
+    // verbatim (2026-12-01, 33/33 rows were single-attempt hard failures).
+    // A genuinely malformed body fails identically everywhere and still costs
+    // one extra dial per candidate, which is cheaper than a hard 422 on a
+    // request another route would have taken.
+    statusCode === 422 ||
     statusCode === 429 ||
     (statusCode >= 500 && statusCode <= 599);
   const mutatesAccount = error.origin === "upstream" && scope === "account";
