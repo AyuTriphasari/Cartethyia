@@ -181,40 +181,42 @@ describe("F-4: tool-call arguments normalize at every ingress", () => {
 });
 
 describe("F-1: tool schema bounds at ingress", () => {
-  test("a schema nested past 24 levels is a 400", () => {
+  test("a schema nested past 48 levels is a 400", () => {
     let schema: unknown = { type: "object", properties: {} };
-    for (let depth = 0; depth < 30; depth += 1)
+    for (let depth = 0; depth < 60; depth += 1)
       schema = { type: "object", properties: { nested: schema } };
     const body = chatBody([{ name: "f", parameters: schema }]);
-    expect(() => chatAdapter.parse(body)).toThrow("nested deeper than 24");
+    expect(() => chatAdapter.parse(body)).toThrow("nested deeper than 48");
   });
 
-  test("a schema serialized above 64 KiB is a 400", () => {
+  test("a schema serialized above 256 KiB is a 400", () => {
     const schema = {
       type: "object",
-      properties: { blob: { type: "string", description: "x".repeat(70 * 1024) } },
+      properties: { blob: { type: "string", description: "x".repeat(300 * 1024) } },
     };
     expect(() => chatAdapter.parse(chatBody([{ name: "f", parameters: schema }]))).toThrow(
-      "the limit is 65536",
+      "the limit is 262144",
     );
   });
 
   test("a schema array above 512 items is a 400", () => {
     const schema = {
       type: "array",
-      items: Array.from({ length: 600 }, (_, index) => ({ type: "string", enum: [String(index)] })),
+      items: Array.from({ length: 5000 }, (_, index) => ({ type: "string", enum: [String(index)] })),
     };
     expect(() => chatAdapter.parse(chatBody([{ name: "f", parameters: schema }]))).toThrow(
-      "the limit is 512",
+      "the limit is 4096",
     );
   });
 
-  test("more than 256 tool declarations is a 400", () => {
-    const tools = Array.from({ length: 257 }, (_, index) => ({
+  test("a declaration count above the old 256 ceiling parses", () => {
+    // No count ceiling: Claude Code ships 350+ deferred declarations and the
+    // upstreams take them, so the ingress guard must not refuse them.
+    const tools = Array.from({ length: 373 }, (_, index) => ({
       name: `tool_${index}`,
       parameters: { type: "object", properties: {} },
     }));
-    expect(() => chatAdapter.parse(chatBody(tools))).toThrow("the limit is 256");
+    expect(chatAdapter.parse(chatBody(tools)).tools).toHaveLength(373);
   });
 
   test("a legitimate deep-enough schema still parses", () => {

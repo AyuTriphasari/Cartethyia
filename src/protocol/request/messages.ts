@@ -490,7 +490,29 @@ export function canonicalToClaudeMessagesPayload(
     // `type: "enabled"` with a `budget_tokens` derived from the level. A
     // canonical `thinking_type` of `disabled` is honored as-is (reasoning off).
     if (request.reasoning.thinking_type === "disabled") {
-      payload.thinking = buildAnthropicThinkingPayload(request.reasoning);
+      // Not every row can say `disabled` (see `ThinkingConfig.offShape`): the
+      // fast 5-5 row only thinks between tool calls and takes
+      // `type: "between_tools"`, the adaptive-only rows refuse the literal and
+      // must be answered with adaptive thinking instead. Either way the caller
+      // asked for "as little as possible", which is what those shapes mean.
+      const offShape = resolvedThinking.offShape;
+      if (offShape === "adaptive") {
+        const { budget_tokens: _dropOffBudget, ...adaptiveIntent } = request.reasoning;
+        payload.thinking = buildAnthropicThinkingPayload({
+          ...adaptiveIntent,
+          display: request.reasoning.display ?? "summarized",
+          thinking_type: "adaptive",
+        });
+      } else if (offShape === "between_tools") {
+        payload.thinking = buildAnthropicThinkingPayload({
+          ...(request.reasoning.display === undefined
+            ? {}
+            : { display: request.reasoning.display }),
+          thinking_type: "between_tools",
+        });
+      } else {
+        payload.thinking = buildAnthropicThinkingPayload(request.reasoning);
+      }
     } else if (adaptiveThinking) {
       // Adaptive thinking carries no budget; the effort below is the control.
       // Starting with Opus 4.7 and the 5-series, adaptive thinking content is
@@ -581,7 +603,45 @@ export function canonicalToClaudeMessagesPayload(
   // needed. A custom Anthropic-compatible reseller that *does* want the OpenAI
   // field gets it from `compatible-adapter.ts`, which owns that decision per
   // provider (`streaming_usage_mode`, with `"none"` as the documented opt-out).
+  capCacheBreakpoints(payload);
   return payload;
+}
+
+/**
+ * Anthropic accepts at most 4 `cache_control` blocks per request.
+ *
+ * The gateway adds two of its own (last system block, last tool) on top of the
+ * caller's breakpoints, so a caller that already spent its four — a Claude Code
+ * agent turn does exactly that — shipped five or six and the upstream answered
+ * `A maximum of 4 blocks with cache_control may be provided. Found 5`, which is
+ * terminal for a body the caller cannot change. The last four breakpoints in
+ * payload order are kept: they are the newest, deepest prefixes, and a caller
+ * that stated four keeps exactly its own and loses only the gateway's pair.
+ */
+export const MAX_CACHE_BREAKPOINTS = 4;
+
+export function capCacheBreakpoints(payload: Record<string, unknown>): void {
+  const carriers = cacheBreakpoints(payload);
+  const excess = carriers.length - MAX_CACHE_BREAKPOINTS;
+  for (let index = 0; index < excess; index += 1) delete carriers[index]!["cache_control"];
+}
+
+/** Every block in the payload that would carry a `cache_control` upstream. */
+export function cacheBreakpoints(payload: Record<string, unknown>): Record<string, unknown>[] {
+  const carriers: Record<string, unknown>[] = [];
+  const collect = (blocks: unknown): void => {
+    if (!Array.isArray(blocks)) return;
+    for (const block of blocks) {
+      if (isRecord(block) && block["cache_control"] !== undefined) carriers.push(block);
+    }
+  };
+  collect(payload["system"]);
+  collect(payload["tools"]);
+  const messages = Array.isArray(payload["messages"]) ? payload["messages"] : [];
+  for (const message of messages) {
+    if (isRecord(message)) collect(message["content"]);
+  }
+  return carriers;
 }
 
 

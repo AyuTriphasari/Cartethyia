@@ -57,12 +57,12 @@ describe("F-6: tool_choice is cross-checked against declared tools", () => {
     const tooMany = {
       type: "allowed_tools",
       mode: "auto",
-      tools: Array.from({ length: 33 }, (_, index) => ({
+      tools: Array.from({ length: 257 }, (_, index) => ({
         type: "function",
         function: { name: `t${index}` },
       })),
     };
-    expect(() => responsesAdapter.parse(body(tooMany))).toThrow("at most 32");
+    expect(() => responsesAdapter.parse(body(tooMany))).toThrow("at most 256");
   });
 
   test("named tool_choice on messages is checked too", () => {
@@ -77,15 +77,16 @@ describe("F-6: tool_choice is cross-checked against declared tools", () => {
 });
 
 describe("F-11: stop sequences share one verdict", () => {
-  test("chat: more than 4 sequences is a 400", () => {
-    expect(() => chatAdapter.parse(chatBody({ stop: ["a", "b", "c", "d", "e"] }))).toThrow(
-      "at most 4",
-    );
+  test("chat: more than 4 sequences is trimmed to four", () => {
+    // Upstreams take four; a fifth used to be a local 400.
+    expect(
+      chatAdapter.parse(chatBody({ stop: ["a", "b", "c", "d", "e"] })).generation_controls.stop,
+    ).toEqual(["a", "b", "c", "d"]);
   });
 
   test("chat: an over-long entry is a 400", () => {
-    expect(() => chatAdapter.parse(chatBody({ stop: ["x".repeat(65)] }))).toThrow(
-      "1..64 characters",
+    expect(() => chatAdapter.parse(chatBody({ stop: ["x".repeat(257)] }))).toThrow(
+      "1..256 characters",
     );
   });
 
@@ -107,9 +108,10 @@ describe("F-11: stop sequences share one verdict", () => {
   test("responses: stop is carried instead of silently dropped", () => {
     const parsed = responsesAdapter.parse({ model: "m", input: "hi", stop: ["END", "STOP"] });
     expect(parsed.generation_controls.stop).toEqual(["END", "STOP"]);
-    expect(() =>
-      responsesAdapter.parse({ model: "m", input: "hi", stop: ["a", "b", "c", "d", "e"] }),
-    ).toThrow("at most 4");
+    expect(
+      responsesAdapter.parse({ model: "m", input: "hi", stop: ["a", "b", "c", "d", "e"] })
+        .generation_controls.stop,
+    ).toEqual(["a", "b", "c", "d"]);
   });
 });
 

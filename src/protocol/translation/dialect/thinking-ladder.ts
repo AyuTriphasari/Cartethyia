@@ -47,6 +47,15 @@ export interface ThinkingConfig {
    * the capability-assessed path.
    */
   readonly reasoningReplay?: boolean;
+  /**
+   * How `thinking: disabled` is expressed on the upstream. Two fifth-generation
+   * rows dropped the literal `disabled`: the fast row only thinks *between*
+   * tool calls and takes `type: "between_tools"`, the adaptive-only rows
+   * (`opus-5-5`, `fable`) refuse it outright and answer `Use
+   * thinking.type.adaptive`. Absent means the caller's `disabled` passes
+   * through unchanged. Verified live per row — see the rules.
+   */
+  readonly offShape?: "between_tools" | "adaptive";
 }
 
 /** Optional model-declared thinking override (compile-time, persisted catalog). */
@@ -145,6 +154,8 @@ interface ThinkingLadderRule {
   readonly reasoningReplay?: boolean;
   /** True when `id` expects the dot → dash normalized id (Claude generations). */
   readonly normalizeClaudeId?: boolean;
+  /** See {@link ThinkingConfig.offShape} — how `disabled` is spelled upstream. */
+  readonly offShape?: "between_tools" | "adaptive";
 }
 
 /**
@@ -177,6 +188,25 @@ const THINKING_LADDER_RULES: readonly ThinkingLadderRule[] = [
     normalizeClaudeId: true,
     efforts: CLAUDE_ADAPTIVE_46_SUPPORTED_EFFORTS,
     mode: "anthropic-adaptive",
+  },
+  // Fifth-generation rows that dropped the literal `disabled`, probed live
+  // 2026-12-07: `sonnet-5-5` answers it with "To turn thinking off on this
+  // model, send thinking.type between_tools"; `opus-5-5` / `fable` answer
+  // "thinking.type.disabled is not supported — use adaptive". They must
+  // precede the generic new-gen rule below.
+  {
+    id: /sonnet-5-5/,
+    normalizeClaudeId: true,
+    efforts: LOW_TO_MAX_SUPPORTED_EFFORTS,
+    mode: "anthropic-adaptive",
+    offShape: "between_tools",
+  },
+  {
+    id: /opus-5-5|fable/,
+    normalizeClaudeId: true,
+    efforts: LOW_TO_MAX_SUPPORTED_EFFORTS,
+    mode: "anthropic-adaptive",
+    offShape: "adaptive",
   },
   // New-gen Claude adaptive: `low..max`.
   {
@@ -287,6 +317,7 @@ export function resolveThinkingForModel(
       ...(rule.defaultLevel === undefined ? {} : { defaultLevel: rule.defaultLevel }),
       ...(rule.requiresEffort === undefined ? {} : { requiresEffort: rule.requiresEffort }),
       ...(rule.reasoningReplay === undefined ? {} : { reasoningReplay: rule.reasoningReplay }),
+      ...(rule.offShape === undefined ? {} : { offShape: rule.offShape }),
     };
     THINKING_RESOLVE_CACHE.set(cacheKey, resolved);
     return resolved;

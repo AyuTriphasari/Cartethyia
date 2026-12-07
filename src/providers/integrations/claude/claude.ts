@@ -50,7 +50,12 @@ import {
 import { getClaudeCliVersion, adoptClaudeCliVersion, getClaudeSdkVersion } from "../../operations/client-versions";
 import { adoptRequiredVersion } from "../../operations/client-version-resolver";
 import { getOrCreateInstallId } from "../shared/install-id";
-import { canonicalToClaudeMessagesPayload } from "../../../protocol/request/messages";
+import {
+  canonicalToClaudeMessagesPayload,
+  cacheBreakpoints,
+  capCacheBreakpoints,
+  MAX_CACHE_BREAKPOINTS as MAX_CACHE_BREAKPOINTS_CLAUDE,
+} from "../../../protocol/request/messages";
 import { applyParamQuirks } from "../../../protocol/translation/quirks";
 import { CLAUDE_BILLING_HEADER_PREFIX, endpointUrl } from "../../../protocol/codecs";
 import { sendClaudeMessagesRequest } from "../../../protocol/upstream/send-claude-messages";
@@ -388,6 +393,21 @@ export class ClaudeAdapter implements ProviderAdapter {
         }
       }
       payload.system = assembled;
+      // The reference client's system breakpoint is intent; the tool
+      // breakpoint the translation layer planted is the expendable one. Drop
+      // it first so the ceiling trims the gateway's mark, not the caller's
+      // prefix shape (`A maximum of 4 blocks with cache_control may be
+      // provided. Found 5.` — every agent turn with three message breakpoints).
+      const toolBlocks = Array.isArray(payload.tools) ? (payload.tools as unknown[]) : [];
+      for (
+        let index = toolBlocks.length - 1;
+        index >= 0 && cacheBreakpoints(payload).length > MAX_CACHE_BREAKPOINTS_CLAUDE;
+        index -= 1
+      ) {
+        const block = toolBlocks[index];
+        if (isRecord(block) && block["cache_control"] !== undefined) delete block["cache_control"];
+      }
+      capCacheBreakpoints(payload);
     }
     const url = endpointUrl(
       this.baseUrl,

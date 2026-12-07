@@ -1,5 +1,4 @@
 import type { CanonicalMessage, CanonicalRequest, ContentPart, GenerationControls, ReasoningIntent, ToolDefinition } from "../../../protocol/canonical-model";
-import { getHeader as readHeader } from "../../../protocol/canonical-model";
 import { requiredObject } from "../adapters";
 import { isRecord } from "../../../protocol/codecs";
 import { parseToolsArray } from "../dialects";
@@ -255,19 +254,95 @@ const THINKING_DISPLAY_VALUES: ReadonlySet<string> = new Set(["summarized", "omi
  */
 const BETA_ONLY_THINKING_DISPLAY_VALUES: ReadonlySet<string> = new Set(["updates"]);
 
+/**
+ * Thinking-type aliases from clients that learned reasoning elsewhere.
+ *
+ * The Messages wire defines exactly `enabled`, `adaptive`, and `disabled`, but
+ * an OpenAI-shaped caller states the same intent as `auto`, `on`/`off`,
+ * `none`, a boolean, or `0`/`1`. Refusing those cost a 400 for a request this
+ * gateway serves fine — live, callers on `claude-opus-5-5` sending
+ * `{"type":"auto"}` failed 100% at parse, in under a second, before any
+ * provider was dialed.
+ */
+const THINKING_TYPE_DISABLED: ReadonlySet<string> = new Set([
+  "disabled",
+  "off",
+  "false",
+  "none",
+  "no",
+  "0",
+]);
+const THINKING_TYPE_ENABLED: ReadonlySet<string> = new Set([
+  "enabled",
+  "on",
+  "true",
+  "yes",
+  "1",
+  "budget",
+  "manual",
+]);
+
+/** Depth used when `auto`/blank/unknown arrives without a budget or effort. */
+const AUTO_THINKING_BUDGET_TOKENS = 1024;
+
+/**
+ * The spellings that name the *shape* rather than a shorthand for it. Only
+ * these keep the local "requires integer budget_tokens" error — an Anthropic
+ * client writing `enabled` can be told what to add, while a caller writing
+ * `on`/`true`/`auto` is stating a policy and gets a default budget.
+ */
+const THINKING_TYPE_SHAPE_WORDS: ReadonlySet<string> = new Set(["enabled", "budget", "manual"]);
+
+/**
+ * Folds a caller's `thinking.type` onto the three wire values.
+ *
+ * `auto` is a policy ("let the model decide"), not a wire value: it maps to
+ * adaptive thinking on a generation that only speaks the adaptive shape, and to
+ * enabled thinking (with a derived budget) everywhere else. A blank or unknown
+ * type is treated the same way — the block itself already says the caller wants
+ * thinking, so failing the request over its spelling costs more than it
+ * explains. `stated` reports whether the caller named a known alias, which is
+ * what decides if a missing budget may be defaulted (an explicit `enabled` with
+ * no size and no effort is still refused).
+ */
+function resolveThinkingType(
+  raw: unknown,
+  generation: number | undefined,
+): { type: "enabled" | "adaptive" | "disabled"; stated: boolean } {
+  const token = typeof raw === "boolean" || typeof raw === "number"
+    ? String(raw)
+    : typeof raw === "string"
+      ? raw.trim().toLowerCase()
+      : "";
+  if (THINKING_TYPE_DISABLED.has(token)) return { type: "disabled", stated: true };
+  if (THINKING_TYPE_ENABLED.has(token))
+    return { type: "enabled", stated: THINKING_TYPE_SHAPE_WORDS.has(token) };
+  // `adaptive`, `auto`, `default`, `dynamic`, blank, or a value we do not know.
+  if (token === "adaptive" || (generation !== undefined && generation >= 4.7))
+    return { type: "adaptive", stated: token === "adaptive" };
+  return { type: "enabled", stated: false };
+}
+
+/**
+ * Parses the `thinking` block. `maxTokens` stays in the signature — the
+ * payload builder owns the `budget_tokens < max_tokens` resize, so the value is
+ * no longer enforced here.
+ */
 export function parseThinking(
   value: unknown,
   model: string,
   options: MessagesParseOptions,
-  maxTokens: number,
+  _maxTokens: number,
   effort?: ReasoningIntent["effort"],
 ): ReasoningIntent | undefined {
   if (value == null) return undefined;
-  const thinking = requiredObject(value, "thinking");
-  const type = thinking.type;
-  if (type !== "enabled" && type !== "adaptive" && type !== "disabled") {
-    throw new Error("Messages thinking.type must be enabled, adaptive, or disabled");
-  }
+  // A caller may state the whole policy as a bare string or boolean
+  // (`thinking: "auto"`, `thinking: true`) instead of the wire's object.
+  const thinking: MessagesWireObject = isRecord(value) ? value : { type: value };
+  const rawType = thinking.type;
+  const budget = thinking.budget_tokens;
+  const generation = parseGeneration(model, options.modelGeneration);
+  const { type, stated } = resolveThinkingType(rawType, generation);
   const display = thinking.display;
   if (
     display !== undefined &&
@@ -300,35 +375,34 @@ export function parseThinking(
       ...(displayValue === undefined ? {} : { display: displayValue }),
     };
   }
-  const budget = thinking.budget_tokens;
-  const generation = parseGeneration(model, options.modelGeneration);
-  const beta =
-    readHeader(options.headers, "anthropic-beta")
-      ?.split(",")
-      .map((part) => part.trim())
-      .includes("interleaved-thinking-2025-05-14") ?? false;
   if (type === "enabled") {
     // A caller may enable thinking without sizing it: on this wire the depth
     // rides in the OpenAI-shaped `reasoning_effort` (or `output_config.effort`).
     // Derive the budget from that level so a budget-era model is served instead
     // of answered with `budget_tokens: Field required`.
+    //
+    // When the caller did not even name a type (`auto`, blank, or an alias we
+    // do not know) the block alone is the request, so an unsized one is given
+    // the wire's floor instead of failing. An explicitly stated `enabled` still
+    // keeps the local error — that caller can be told what to add.
     const effectiveBudget =
       budget ??
       (effort !== undefined && effort !== "none"
         ? clampBudgetToWireFloor("budget", LEVEL_TO_BUDGET[effort])
-        : undefined);
+        : stated
+          ? undefined
+          : AUTO_THINKING_BUDGET_TOKENS);
     if (!finiteNumber(effectiveBudget) || !Number.isInteger(effectiveBudget))
       throw new Error("Manual Messages thinking requires integer budget_tokens");
-    if (generation !== undefined && generation >= 4.7)
-      throw new Error("Manual Messages thinking is rejected for model generation 4.7+");
-    // Only a caller-supplied budget is held to `budget < max_tokens`. A budget
-    // derived above is sized against `max_tokens` by the payload builder
-    // (`ensureMaxTokensForThinking`), so checking it here would refuse a request
-    // the builder would have served.
-    if (effectiveBudget < 1024 || (budget !== undefined && !beta && effectiveBudget >= maxTokens))
-      throw new Error(
-        "Messages thinking budget_tokens must be at least 1024 and less than max_tokens",
-      );
+    // `budget_tokens < max_tokens` is NOT re-checked here: the payload builder
+    // owns it (`ensureMaxTokensForThinking` raises max_tokens to fit), so a
+    // local 400 refused requests the builder serves. Claude Code ships
+    // `budget_tokens: 31999` with `max_tokens: 8192` on budget-era rows and was
+    // answered `budget_tokens must be ... less than max_tokens` every turn.
+    // Generation is not checked either: an adaptive-era row re-shapes the
+    // payload to `type: "adaptive"` regardless of what the caller stated.
+    if (effectiveBudget < 1024)
+      throw new Error("Messages thinking budget_tokens must be at least 1024");
     return {
       thinking_type: "enabled",
       budget_tokens: effectiveBudget,
@@ -343,11 +417,6 @@ export function parseThinking(
     throw new Error(
       "Adaptive Messages thinking budget_tokens must be an integer of at least 1024 when supplied",
     );
-  }
-  // Adaptive thinking carries the same `budget_tokens < max_tokens` rule as
-  // manual mode; only the interleaved-thinking beta relaxes it.
-  if (finiteNumber(budget) && !beta && budget >= maxTokens) {
-    throw new Error("Adaptive Messages thinking budget_tokens must be less than max_tokens");
   }
   return {
     thinking_type: "adaptive",

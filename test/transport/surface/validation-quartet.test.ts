@@ -90,11 +90,11 @@ describe("F-12: response_format bounds", () => {
 
   test("schema bounds apply (F-1 table reused)", () => {
     let schema: unknown = { type: "object", properties: {} };
-    for (let depth = 0; depth < 30; depth += 1)
+    for (let depth = 0; depth < 60; depth += 1)
       schema = { type: "object", properties: { nested: schema } };
     expect(() =>
       parseResponseFormat({ type: "json_schema", json_schema: { name: "ok", schema } }),
-    ).toThrow("nested deeper than 24");
+    ).toThrow("nested deeper than 48");
   });
 
   test("a well-formed json_schema parses on both spellings", () => {

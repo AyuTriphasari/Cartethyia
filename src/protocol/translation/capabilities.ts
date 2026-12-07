@@ -417,24 +417,24 @@ export function deriveRequiredCapabilities(
 const MAX_CACHE_BREAKPOINTS = 4;
 
 /**
- * Validates the cache-breakpoint count at the preflight boundary — before
- * admission or dispatch — so an over-limit request fails once with a typed
- * 400 input error instead of throwing a bare `Error` deep inside a
- * provider's payload builder, where it could be misread as a
- * candidate-specific dispatch failure and retried against another candidate
- * for a request that will fail identically every time regardless of which
- * candidate serves it.
+ * Trims the cache-breakpoint count at the preflight boundary — before
+ * admission or dispatch — so an over-limit request is served instead of
+ * throwing deep inside a provider's payload builder, where it could be
+ * misread as a candidate-specific dispatch failure and retried against another
+ * candidate for a request that will fail identically every time.
+ *
+ * Trimming rather than refusing: Anthropic's ceiling counts *all* marked
+ * blocks, including the two this gateway adds (last system block, last tool),
+ * so a caller stating four was already over the wire limit and a fifth
+ * statement would otherwise be unrecoverable. The last four indices are kept —
+ * the deepest prefixes, which are the ones worth caching — and the payload
+ * builders cap their own additions as well.
  */
-function validateCacheBreakpoints(hint: CacheHint | undefined): void {
+function validateCacheBreakpoints(hint: CacheHint | undefined, request: CanonicalRequest): void {
   if (hint === undefined || hint === "stable_prefix") return;
-  if (hint.list.length > MAX_CACHE_BREAKPOINTS) {
-    throw new GatewayError(
-      "invalid_request",
-      400,
-      `cache_hint declares ${hint.list.length} breakpoints; at most ${MAX_CACHE_BREAKPOINTS} are supported (request {requestId}). Check the shape of what you sent — then resend 🪞`,
-      { breakpoint_count: hint.list.length, max_breakpoints: MAX_CACHE_BREAKPOINTS },
-    );
-  }
+  if (hint.list.length <= MAX_CACHE_BREAKPOINTS) return;
+  const list = [...new Set(hint.list)].slice(-MAX_CACHE_BREAKPOINTS);
+  request.cache_hint = { kind: "breakpoint", list };
 }
 
 /**
@@ -447,7 +447,7 @@ export function projectForRoute(
   request: CanonicalRequest,
   capabilities: RouteCapabilities,
 ): ProjectedRequest {
-  validateCacheBreakpoints(request.cache_hint);
+  validateCacheBreakpoints(request.cache_hint, request);
   const requiredCapabilities = deriveRequiredCapabilities(request);
 
   for (const required of requiredCapabilities) {

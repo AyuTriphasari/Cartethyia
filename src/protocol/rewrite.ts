@@ -123,7 +123,7 @@ function toWellFormedWalk(value: unknown, walk: RewriteWalk): unknown {
  * The ingress middleware (`body-policy.ts`) imports this constant for the
  * envelope check, so the two enforcement points cannot drift apart.
  */
-export const MAX_JSON_DEPTH = 64;
+export const MAX_JSON_DEPTH = 128;
 
 /**
  * Rejects a value nested deeper than {@link MAX_JSON_DEPTH}.

@@ -29,7 +29,12 @@ export function reasoningEffortFromIntent(reasoning: ReasoningIntent | undefined
   if (reasoning === undefined) return undefined;
   if (reasoning.thinking_type === "disabled") return "none";
   if (reasoning.effort !== undefined) return reasoning.effort;
-  if (reasoning.thinking_type !== "enabled" && reasoning.thinking_type !== "adaptive") return undefined;
+  if (
+    reasoning.thinking_type !== "enabled" &&
+    reasoning.thinking_type !== "adaptive" &&
+    reasoning.thinking_type !== "between_tools"
+  )
+    return undefined;
   const budget = reasoning.budget_tokens;
   // No budget means the caller enabled thinking without sizing it — the
   // ladder's default ask. A sized budget maps to the nearest tier.

@@ -10,7 +10,6 @@ import { isRecord } from "../../protocol/codecs";
 import { completeRequiredSchema } from "../../protocol/codecs";
 import type { ToolDefinition } from "../../protocol/canonical-model";
 import {
-  TOOL_DECLARATIONS_MAX,
   validateToolName,
   validateToolSchemaBounds,
 } from "../../protocol/tool-schema";
@@ -261,10 +260,9 @@ export function parseToolsArray(
   const label = TOOL_DIALECT_LABELS[dialect];
   if (!Array.isArray(value)) throw new Error(`${label} tools must be an array`);
   if (value.length === 0) return undefined;
-  if (value.length > TOOL_DECLARATIONS_MAX)
-    throw new Error(
-      `${label} tools carries ${value.length} declarations; the limit is ${TOOL_DECLARATIONS_MAX}`,
-    );
+  // No count ceiling: Claude Code ships 350+ deferred declarations and the
+  // upstreams accept them, so a fixed number here only refuses real traffic.
+  // Each declaration is still bounded by the per-schema size/depth guards.
   // F-2: two tools with one name pair the ledger against the first while
   // every provider takes the last — a duplicate is a client bug, refused
   // here instead of silently misbehaving.
@@ -308,17 +306,18 @@ export function applyServiceTier(
   else controls[extensionKey] = value;
 }
 
-// F-11: stop-sequence bounds — both OpenAI and Anthropic cap stop sequences
-// at 4, and an entry long enough to be useful never exceeds 64 characters.
+// F-11: stop-sequence bounds. Both OpenAI and Anthropic cap the *count* at 4,
+// so an over-long list is trimmed (the payload builders trim too) rather than
+// refused; the per-entry length bound is only a sanity ceiling.
 const STOP_MAX_SEQUENCES = 4;
-const STOP_MAX_SEQUENCE_LENGTH = 64;
+const STOP_MAX_SEQUENCE_LENGTH = 256;
 
 /**
  * F-11: one shared `stop` verdict per surface. The Chat surface accepted any
  * all-string array unbounded, Messages forwarded arrays with numbers or
  * objects in them, and Responses dropped the field silently. Every dialect
- * now answers the same way: strings only, each 1..64 characters, at most 4
- * entries — else a 400 naming what arrived.
+ * now answers the same way: strings only, each 1..256 characters; a list longer
+ * than 4 is trimmed because every upstream takes four.
  */
 export function parseStopSequences(
   value: unknown,
@@ -334,23 +333,20 @@ export function parseStopSequences(
   }
   if (Array.isArray(value)) {
     if (value.length === 0) return undefined;
-    if (value.length > STOP_MAX_SEQUENCES)
-      throw new Error(
-        `${label} stop accepts at most ${STOP_MAX_SEQUENCES} sequences; received ${value.length}`,
-      );
     for (const entry of value) {
       if (typeof entry !== "string" || entry.length === 0 || entry.length > STOP_MAX_SEQUENCE_LENGTH)
         throw new Error(
           `${label} stop sequences must be strings of 1..${STOP_MAX_SEQUENCE_LENGTH} characters`,
         );
     }
-    return value as readonly string[];
+    // Upstreams take at most 4: keep the first four instead of a 400.
+    return (value as readonly string[]).slice(0, STOP_MAX_SEQUENCES);
   }
   throw new Error(`${label} stop must be a string or an array of strings`);
 }
 
 /** F-6: `allowed_tools` selections accept at most this many entries. */
-const TOOL_CHOICE_MAX_ALLOWED = 32;
+const TOOL_CHOICE_MAX_ALLOWED = 256;
 
 /**
  * F-6: cross-checks a parsed `tool_choice` against the declared tools.
@@ -458,8 +454,17 @@ export function parseReasoningIntent(body: Record<string, unknown>): ReasoningIn
     const context = readString(reasoningObj, "context");
     if (context === "current_turn" || context === "all_turns") reasoning.context = context;
     const thinkingType = readString(reasoningObj, "thinking_type");
-    if (thinkingType === "enabled" || thinkingType === "adaptive" || thinkingType === "disabled")
-      reasoning.thinking_type = thinkingType;
+    // F-13: an alias the Messages wire does not spell (`auto`, `off`, `on`,
+    // `none`) used to be dropped here, so a caller who explicitly asked for
+    // thinking silently got a request without it. The same fold the Messages
+    // parser applies keeps the two surfaces in step; a blank or unknown value
+    // is `auto` (the block is the request, `disabled` is the opt-out).
+    const thinkingToken = thinkingType?.trim().toLowerCase();
+    if (thinkingToken === "disabled" || thinkingToken === "off" || thinkingToken === "false" || thinkingToken === "none")
+      reasoning.thinking_type = "disabled";
+    else if (thinkingToken === "enabled" || thinkingToken === "on" || thinkingToken === "true")
+      reasoning.thinking_type = "enabled";
+    else if (thinkingToken !== undefined) reasoning.thinking_type = "adaptive";
     const budget = readNumber(reasoningObj, "budget_tokens");
     if (budget !== undefined) {
       // F-13: the same floor the Messages thinking parser enforces — a

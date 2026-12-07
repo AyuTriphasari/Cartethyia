@@ -161,7 +161,12 @@ export interface ReasoningIntent {
   summary?: string;
   /** Requested summary verbosity when generating reasoning. */
   summary_mode?: "auto" | "concise" | "detailed";
-  thinking_type?: "enabled" | "adaptive" | "disabled";
+  /**
+   * Reasoning shape on the Anthropic wire. `between_tools` is the fifth-
+   * generation fast row's answer to "off": it writes thinking only between tool
+   * calls, never before the response.
+   */
+  thinking_type?: "enabled" | "adaptive" | "disabled" | "between_tools";
   budget_tokens?: number;
   /** [CC] `output_config.task_budget` (task budget, distinct from token budget). */
   task_budget?: number;

@@ -454,22 +454,22 @@ describe("readIngressBody — the nesting depth bound", () => {
   }
 
   test("a body at the documented depth is accepted", () => {
-    // 64 is the documented maximum; the check is `depth > MAX_JSON_DEPTH`, so a
-    // document exactly 64 deep passes.
-    return expect(readIngressBody(request("/v1/chat/completions", nested(64)))).resolves.toBeDefined();
+    // 128 is the documented maximum; the check is `depth > MAX_JSON_DEPTH`, so a
+    // document exactly 128 deep passes.
+    return expect(readIngressBody(request("/v1/chat/completions", nested(128)))).resolves.toBeDefined();
   });
 
   test("a body past the depth bound is a 400", async () => {
     // The walk is recursive, so an unbounded body is a stack-overflow primitive.
     // This is the assertion that the bound exists.
-    const failure = await rejection(request("/v1/chat/completions", nested(200)));
+    const failure = await rejection(request("/v1/chat/completions", nested(400)));
     expect(failure.status).toBe(400);
     // The message must name the depth limit, or the client cannot size its payload.
-    expect(failure.message).toContain("64");
+    expect(failure.message).toContain("128");
   });
 
   test("the depth bound applies to objects as well as arrays", () => {
-    const deepObject = `${'{"a":'.repeat(200)}0${"}".repeat(200)}`;
+    const deepObject = `${'{"a":'.repeat(400)}0${"}".repeat(400)}`;
     return expect(readIngressBody(request("/v1/chat/completions", deepObject))).rejects.toBeInstanceOf(
       GatewayError,
     );

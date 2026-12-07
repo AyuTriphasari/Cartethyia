@@ -20,14 +20,21 @@ import { descend, ROOT_WALK, shouldStop, type RewriteWalk } from "./rewrite";
 // and per-provider clamps keep theirs.
 
 /** Serialized JSON-Schema size ceiling for one tool declaration. */
-export const TOOL_SCHEMA_MAX_BYTES = 64 * 1024;
+export const TOOL_SCHEMA_MAX_BYTES = 256 * 1024;
 /** Nesting ceiling for one tool declaration's schema. */
-export const TOOL_SCHEMA_MAX_DEPTH = 24;
+export const TOOL_SCHEMA_MAX_DEPTH = 48;
 /** Items ceiling for any single array inside a tool schema. */
-export const TOOL_SCHEMA_MAX_ARRAY_ITEMS = 512;
-/** Tools declared per request. */
+export const TOOL_SCHEMA_MAX_ARRAY_ITEMS = 4096;
+/**
+ * Tools declared per request.
+ *
+ * History: this was a hard ingress 400. Claude Code now ships 350+ deferred
+ * tool declarations and the upstreams take them, so a count ceiling only
+ * refuses legitimate traffic — the per-schema size/depth bounds above still
+ * catch the pathological case. The constant stays for the docs and the
+ * providers that clamp their own.
+ */
 export const TOOL_DECLARATIONS_MAX = 256;
-
 /**
  * Tool-name contract at ingress (proposal F-2).
  *

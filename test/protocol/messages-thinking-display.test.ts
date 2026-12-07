@@ -96,12 +96,17 @@ describe("thinking budget derived from effort", () => {
     expect(parsed?.budget_tokens).toBe(4096);
   });
 
-  test("an explicit budget above max_tokens is still refused", () => {
-    // Only a budget this gateway derived is resized by the payload builder; a
-    // caller's own number keeps the `budget < max_tokens` contract.
-    expect(() =>
-      parseThinking({ type: "enabled", budget_tokens: 128000 }, MODEL, {}, 128000),
-    ).toThrow(/less than max_tokens/);
+  test("an explicit budget above max_tokens is served, not refused", () => {
+    // The payload builder raises max_tokens to fit (ensureMaxTokensForThinking),
+    // so a caller budget at/over max_tokens is not a local error any more —
+    // Claude Code sends 31999 with max_tokens 8192 on every budget-era turn.
+    const parsed = parseThinking(
+      { type: "enabled", budget_tokens: 128000 },
+      MODEL,
+      {},
+      1024,
+    );
+    expect(parsed?.budget_tokens).toBe(128000);
   });
 });
 
