@@ -58,6 +58,7 @@ import {
 } from "../../../protocol/request/messages";
 import { applyParamQuirks } from "../../../protocol/translation/quirks";
 import { CLAUDE_BILLING_HEADER_PREFIX, endpointUrl } from "../../../protocol/codecs";
+import { postUpstreamJson } from "../../../protocol/upstream/post-json";
 import { sendClaudeMessagesRequest } from "../../../protocol/upstream/send-claude-messages";
 import {
   fallbackCreditRequestBody,
@@ -185,6 +186,72 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.fetchFn = options.fetch ?? globalThis.fetch;
     this.baseUrl = options.base_url;
     this.customHeaders = options.custom_headers;
+  }
+
+  /**
+   * Posts an opaque body to the candidate's own path on this provider's host.
+   *
+   * Live caller: `POST /v1/messages/count_tokens`. That body is neither a
+   * `CanonicalRequest` nor a stream of canonical events — it is the upstream's
+   * own shape — so it must not travel through `dispatch` (which would re-encode
+   * it). Only the headers are produced here: same credential, identity and beta
+   * negotiation as a Messages turn, minus the payload builder. An unknown beta
+   * is dropped rather than rejected because a count is a side request and a
+   * caller's agent-only beta has nothing to opt into on it.
+   *
+   * Without this method the transport answered every count on this provider
+   * with `capability_unsupported`, so an endpoint checker counted a working
+   * Anthropic route as broken.
+   */
+  async dispatchNativeService(
+    body: Record<string, unknown>,
+    candidate: ProviderDispatchTarget,
+    context: ProviderDispatchContext,
+  ): Promise<Response> {
+    const credentialKind = context.credential.credential_kind;
+    if (credentialKind !== "oauth" && credentialKind !== "scoped_access_token") {
+      assertCredentialKind(
+        context.credential,
+        ["oauth", "scoped_access_token", "api_key"],
+        "claude",
+      );
+    }
+    const isOAuth =
+      credentialKind === "oauth" || credentialKind === "scoped_access_token";
+    const incomingBeta = getHeader(context.request_headers, "anthropic-beta");
+    const sessionId = getHeader(context.request_headers, "x-claude-code-session-id");
+    const headers = buildClaudeHeaders(
+      context.credential.secret,
+      context.credential.account_id,
+      {
+        credential_kind: credentialKind,
+        custom_headers: filterClaudeCustomHeaders({
+          ...this.customHeaders,
+          ...context.credential.custom_headers,
+        }),
+        capabilities: candidate.capabilities,
+        unsupported_beta_policy: "drop",
+        target_provider: "claude",
+        ...(context.request_headers === undefined
+          ? {}
+          : { request_headers: context.request_headers }),
+        ...(sessionId === undefined ? {} : { session_id: sessionId }),
+        ...(incomingBeta === undefined ? {} : { anthropic_beta: incomingBeta }),
+      },
+    );
+    const url = endpointUrl(
+      this.baseUrl,
+      candidate.endpoint_path || "/v1/messages/count_tokens",
+      isOAuth,
+    );
+    const outboundFetch = context.outbound_fetch ?? this.fetchFn;
+    // Through the shared deadline executor, exactly like the compatible
+    // adapter: the raw `abort_signal` fires once the handler's own work settles
+    // and would kill the body stream before the caller reads it ("AbortError:
+    // request complete", reset connection).
+    const upstream = await postUpstreamJson(url, headers, body, context, outboundFetch);
+    upstream.release();
+    return upstream.res;
   }
 
   async *dispatch(
