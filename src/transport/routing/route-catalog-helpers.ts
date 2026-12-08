@@ -69,6 +69,7 @@ export function buildCapabilityProfile(row: {
   reasoning: boolean;
   toolCall: boolean;
   providerId: string;
+  wireFamily?: string;
 }): Record<string, boolean> {
   const mods =
     row.modalities != null && typeof row.modalities === "object"
@@ -106,7 +107,15 @@ export function buildCapabilityProfile(row: {
     // the provider registry.
     bespokeWire: !codecEncodesRichContent,
     image: inputMods.includes("image") || richContentByCodec,
-    document: inputMods.includes("document") || richContentByCodec,
+    // PDF is a Messages-wire property, not a row property: every Anthropic
+    // model takes a `document` block, so a row that only declares `text` and
+    // `image` still serves one. Without this the preflight degraded the block
+    // to the literal "[document]" and the model answered "no PDF attached" —
+    // a document probe scored zero while the upstream was perfectly capable.
+    // A model that truly cannot read PDFs answers its own 400, which is the
+    // same contract every other modality uses here.
+    document:
+      inputMods.includes("document") || richContentByCodec || row.wireFamily === "messages",
     audio: inputMods.includes("audio") || richContentByCodec,
     mediaGeneration: outputMods.includes("image"),
     tools: true,
@@ -151,8 +160,9 @@ export function capabilityProfileFor(row: {
   toolCall: boolean;
   providerId: string;
   modelId: string;
+  wireFamily: string;
 }): Record<string, boolean> {
-  const key = `${row.providerId}/${row.modelId}/${JSON.stringify(row.modalities ?? null)}`;
+  const key = `${row.providerId}/${row.modelId}/${row.wireFamily}/${JSON.stringify(row.modalities ?? null)}`;
   const cached = capabilityProfileCache.get(key);
   if (cached !== undefined) return cached;
   const profile = buildCapabilityProfile(row);
