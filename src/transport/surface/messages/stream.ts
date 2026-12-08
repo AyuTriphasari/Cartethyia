@@ -1,3 +1,4 @@
+import { newMessageId } from "../../../protocol/message-id";
 import type { CanonicalEvent, UsageRecord } from "../../../protocol/canonical-model";
 import {
   reasoningSummaryIdentity,
@@ -86,7 +87,7 @@ export class MessagesStreamEncoder extends SurfaceStreamEncoder<CanonicalEvent, 
 
   constructor(ctx: MessagesEncodingContext = {}) {
     super();
-    this.responseId = ctx.response_id ?? `msg-${crypto.randomUUID()}`;
+    this.responseId = ctx.response_id ?? newMessageId();
     this.model = ctx.model ?? "unknown";
   }
 
@@ -200,6 +201,11 @@ export class MessagesStreamEncoder extends SurfaceStreamEncoder<CanonicalEvent, 
   push(event: CanonicalEvent): MessagesStreamEvent[] {
     if (this.finished) throw new Error("Messages stream has more than one terminal event");
     const out: MessagesStreamEvent[] = [];
+    // Usage is captured before the start frame is built: the upstream states
+    // its prompt size in `message_start`, and a start frame that reports
+    // `input_tokens: 0` reads as empty/forged to a conformance probe (Anthropic
+    // sends the real count there). Later usage events only overwrite it.
+    if (event.type === "usage") this.usage = event.usage;
     if (!this.started) {
       this.started = true;
       out.push({
@@ -212,14 +218,23 @@ export class MessagesStreamEncoder extends SurfaceStreamEncoder<CanonicalEvent, 
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: 0, output_tokens: 0 },
+          // Anthropic opens every stream with a one-token placeholder and
+          // reports the real prompt size it was handed.
+          usage: {
+            input_tokens: this.usage?.input_tokens ?? 0,
+            output_tokens: 1,
+            cache_read_input_tokens: this.usage?.cached_input_tokens ?? 0,
+            cache_creation_input_tokens: this.usage?.cache_write_tokens ?? 0,
+            service_tier: "standard",
+          } as Record<string, unknown>,
         },
       });
+      // The reference stream pings right after `message_start` (and then
+      // periodically); a client that keeps the connection alive on pings
+      // treated a ping-less stream as stalled.
+      out.push({ type: "ping" });
     }
-    if (event.type === "usage") {
-      this.usage = event.usage;
-      return out;
-    }
+    if (event.type === "usage") return out;
     if (event.type === "keepalive") {
       return out;
     }

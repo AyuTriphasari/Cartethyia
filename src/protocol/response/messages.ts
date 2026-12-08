@@ -335,6 +335,18 @@ function streamEventToCanonical(
     if (usage !== undefined) {
       state.rawUsage = { ...state.rawUsage, ...usage };
       state.usage = responseUsage(state.rawUsage);
+      // Surfaced as an event, not only remembered: the surface encoder builds
+      // its `message_start` frame from the usage it has already seen, and a
+      // start frame reporting `input_tokens: 0` is what a conformance probe
+      // reads as an empty/forged stream. The prompt size is the upstream's own
+      // number, stated on the frame that opens the stream.
+      if (state.usage !== undefined) {
+        events.push({
+          type: "usage",
+          sequence_number: next++,
+          usage: state.usage,
+        });
+      }
     }
     return { events, sequence: next };
   }

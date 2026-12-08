@@ -57,6 +57,7 @@ export interface MessagesStreamEvent extends MessagesWireObject {
     | "content_block_stop"
     | "message_delta"
     | "message_stop"
+    | "ping"
     | "error";
 }
 
