@@ -155,4 +155,30 @@ describe("capability profile memo", () => {
     expect(after).toBeLessThanOrEqual(4096);
     expect(after).toBeGreaterThanOrEqual(before); // only grows toward the cap
   });
+
+  test("a Messages-wire row serves documents even when it declares text+image", () => {
+    // Every Anthropic model takes a `document` block; the row's modality list
+    // is about inbound media, not about PDF. Without this the preflight
+    // rewrote the block to "[document]" and the model answered "no PDF".
+    const profile = buildCapabilityProfile({
+      modalities: { input: ["text", "image"], output: ["text"] },
+      reasoning: true,
+      toolCall: true,
+      providerId: "claude",
+      wireFamily: "messages",
+    });
+    expect(profile.document).toBe(true);
+    expect(profile.image).toBe(true);
+  });
+
+  test("a chat-wire row keeps the declaration as the answer", () => {
+    const profile = buildCapabilityProfile({
+      modalities: { input: ["text"], output: ["text"] },
+      reasoning: false,
+      toolCall: false,
+      providerId: OPENAI,
+      wireFamily: "chat",
+    });
+    expect(profile.document).toBe(false);
+  });
 });

@@ -29,6 +29,25 @@ export interface ParamQuirk {
   readonly stripControls?: readonly (keyof GenerationControls)[];
   /** Upper bound applied to `generation_controls.max_tokens` when exceeded. */
   readonly clampMaxOutput?: number;
+  /**
+   * Rewrite a forced `tool_choice` (`required`, or a named tool) to `auto`.
+   *
+   * The newest generation answers `tool_choice: type "tool" and "any" are not
+   * supported for this model` — a hard 400 on a request the same model serves
+   * fine without it. `auto` keeps the tools themselves; only the *forced*
+   * selection is lost, which beats losing the turn.
+   */
+  readonly coerceToolChoiceToAuto?: boolean;
+  /**
+   * Drop a trailing assistant message (a caller "prefill").
+   *
+   * Same generation, same shape of refusal: `This model does not support
+   * assistant message prefill. The conversation must end with a user message.`
+   * Only text-only trailing turns are dropped — an assistant turn that carries
+   * `tool_use` is structurally required and staying is better than breaking the
+   * tool-call pairing.
+   */
+  readonly dropAssistantPrefill?: boolean;
 }
 
 /** Per-wire output-token policy, in one table instead of per-builder branches. */
@@ -144,6 +163,18 @@ function rejectsSamplingParams(modelId: string): boolean {
 }
 
 /**
+ * Model generations that refuse a forced `tool_choice` and assistant prefill.
+ *
+ * Same generation boundary as {@link rejectsSamplingParams} — the 4.7+/5.x
+ * rework dropped all three, and they were each measured as a 400 on the live
+ * API (`claude-opus-5-5`). Older rows still take `any`/`tool` and prefill, so
+ * the coercion cannot be applied to the whole family.
+ */
+function rejectsForcedToolChoice(modelId: string): boolean {
+  return rejectsSamplingParams(modelId);
+}
+
+/**
  * Confirmed quirks only.
  *
  * `anthropic`/`claude` carry the sampling-parameter row because both reach the
@@ -175,13 +206,17 @@ const PARAM_QUIRKS: readonly ParamQuirk[] = [
   },
   {
     provider: "anthropic",
-    matchModel: rejectsSamplingParams,
+    matchModel: rejectsForcedToolChoice,
     stripControls: ["temperature", "top_p", "top_k"],
+    coerceToolChoiceToAuto: true,
+    dropAssistantPrefill: true,
   },
   {
     provider: "claude",
-    matchModel: rejectsSamplingParams,
+    matchModel: rejectsForcedToolChoice,
     stripControls: ["temperature", "top_p", "top_k"],
+    coerceToolChoiceToAuto: true,
+    dropAssistantPrefill: true,
   },
 ];
 
@@ -258,5 +293,34 @@ export function applyParamQuirks(
     }
   }
 
-  return changed ? { ...request, generation_controls: controls } : request;
+  let toolChoice = request.tool_choice;
+  if (quirk?.coerceToolChoiceToAuto === true && isForcedToolChoice(toolChoice)) {
+    toolChoice = "auto";
+    changed = true;
+  }
+
+  let messages = request.messages;
+  if (quirk?.dropAssistantPrefill === true) {
+    const last = messages[messages.length - 1];
+    const textOnly = last?.content.every((part) => part.kind === "text" || part.kind === "refusal");
+    if (last !== undefined && last.role === "assistant" && textOnly === true) {
+      messages = messages.slice(0, -1);
+      changed = true;
+    }
+  }
+
+  if (!changed) return request;
+  return {
+    ...request,
+    generation_controls: controls,
+    ...(toolChoice === undefined ? {} : { tool_choice: toolChoice }),
+    messages,
+  };
+}
+
+/** A `tool_choice` that forces a call, i.e. one the newest rows refuse. */
+function isForcedToolChoice(choice: CanonicalRequest["tool_choice"]): boolean {
+  if (choice === undefined || choice === "auto" || choice === "none") return false;
+  if (choice === "required") return true;
+  return choice.type === "tool";
 }

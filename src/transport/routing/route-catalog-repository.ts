@@ -406,7 +406,14 @@ class RouteCatalogBuildContext {
     // (grep finds no write to `capability_profile`), and is shared by every
     // candidate this row fans out to — so a rebuild no longer constructs a
     // fresh object per model on top of the fan-out it already had.
-    const capabilityProfile = capabilityProfileFor(model);
+    const capabilityProfile = capabilityProfileFor({
+      providerId: model.providerId,
+      modelId: model.modelId,
+      wireFamily: model.wireFamily,
+      modalities: model.modalities,
+      reasoning: model.reasoning,
+      toolCall: model.toolCall,
+    });
     if (accounts.length === 0) {
       return this.buildPublicCandidates(model, capabilityProfile, providerTenantId);
     }
