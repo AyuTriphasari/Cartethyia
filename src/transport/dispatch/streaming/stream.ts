@@ -33,6 +33,7 @@
  * encoded frames a client reads and the in-flight gauge returning to zero — so
  * a change here that alters behavior fails there.
  */
+import { newMessageId } from "../../../protocol/message-id";
 import { GatewayError } from "../../../protocol/gateway-error";
 import type { CanonicalEvent, CanonicalRequest } from "../../../protocol/canonical-model";
 import type { ProviderAdapter, ResolvedCredential } from "../../../providers/provider-contracts";
@@ -255,7 +256,7 @@ export async function dispatchStreamingAttempt(input: StreamingDispatchInput): P
           suffix: canonicalRequest.generation_controls["extension:completion.suffix"],
         }
       : canonicalRequest.source_surface === "messages"
-        ? { response_id: `msg-${crypto.randomUUID()}`, model: candidate.model_id }
+        ? { response_id: newMessageId(), model: candidate.model_id }
         : streamOptions,
     recoverableResponsesPrelude,
     { captureMode },

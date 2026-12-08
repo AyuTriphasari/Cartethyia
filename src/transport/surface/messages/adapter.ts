@@ -1,3 +1,4 @@
+import { newMessageId } from "../../../protocol/message-id";
 import type { CanonicalEvent, CanonicalRequest, GenerationControls, ReasoningIntent } from "../../../protocol/canonical-model";
 import type { SurfaceAdapter } from "../adapters";
 import { lastEventOfType, requiredObject } from "../adapters";
@@ -147,7 +148,7 @@ export class MessagesAdapter implements SurfaceAdapter {
     events: readonly CanonicalEvent[],
     context: MessagesEncodingContext = {},
   ): MessagesResponse | MessagesErrorResponse {
-    const responseId = context.response_id ?? `msg-${crypto.randomUUID()}`;
+    const responseId = context.response_id ?? newMessageId();
     const model = context.model ?? startModel(events) ?? "unknown";
     const data = stopData(events);
     const { blocks: content, droppedUnnamedToolCalls } = groupedBlocks(events);

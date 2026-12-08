@@ -171,3 +171,33 @@ test("stopData leaves a client aborted terminal without error event as not faile
   ]);
   expect(failed).toBe(false);
 });
+
+test("message_start carries an upstream-shaped id, real prompt usage and a ping", () => {
+  // A conformance probe reads three things off the opening frame: the id shape
+  // (`msg_` + base62, not a UUID with dashes), the prompt size it was handed
+  // (`input_tokens: 0` reads as empty/forged), and that the stream pings so a
+  // waiting client does not treat it as stalled.
+  const events = collect([
+    {
+      type: "usage",
+      sequence_number: 1,
+      usage: {
+        input_tokens: 49,
+        cached_input_tokens: 12,
+        cache_write_tokens: 7,
+        uncached_input_tokens: 37,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        estimated_cost: null,
+      },
+    } as never,
+    { type: "content_delta", sequence_number: 2, content: { kind: "text", text: "hi" } } as never,
+    { type: "terminal", sequence_number: 3, state: "complete" } as never,
+  ]);
+  const start = events[0] as any;
+  expect(start.type).toBe("message_start");
+  expect(start.message.id).toMatch(/^msg_[A-Za-z0-9]{20,}$/);
+  expect(start.message.usage.input_tokens).toBe(49);
+  expect(start.message.usage.cache_read_input_tokens).toBe(12);
+  expect((events[1] as any).type).toBe("ping");
+});
