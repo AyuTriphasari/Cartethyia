@@ -66,13 +66,38 @@ describe("claude client-control betas", () => {
     expect(result.accepted).toContain("some-brand-new-2026-10-01");
   });
 
-  test("display-updates stays opt-in, not baseline", () => {
-    // Its response shape needs a decoder, so it must not be forwarded blind.
+  test("display-updates is accepted on a native Anthropic target", () => {
+    // The value streams ordinary `thinking_delta` frames — the decoder already
+    // reads them — so refusing the beta only stranded clients that state it.
     const result = negotiateAnthropicBetas("thinking-display-updates-2026-08-18", {
       target_provider: "claude",
       credential_kind: "oauth",
       capabilities: {},
     });
-    expect(result.rejected).toHaveLength(1);
+    expect(result.accepted).toContain("thinking-display-updates-2026-08-18");
+  });
+
+  test("display-updates still needs a declaration off the Anthropic wire", () => {
+    // Every other integration hardcodes a beta header that does not name it,
+    // so the upstream would see the value without its gate.
+    const result = negotiateAnthropicBetas("thinking-display-updates-2026-08-18", {
+      target_provider: "some-reseller",
+      credential_kind: "api_key",
+      capabilities: {},
+    });
+    expect(result.rejected.map((entry) => entry.beta)).toEqual([
+      "thinking-display-updates-2026-08-18",
+    ]);
+  });
+
+  test("a route that declares display-updates false keeps refusing it", () => {
+    const result = negotiateAnthropicBetas("thinking-display-updates-2026-08-18", {
+      target_provider: "claude",
+      credential_kind: "api_key",
+      capabilities: { thinking_display_updates: false },
+    });
+    expect(result.rejected.map((entry) => entry.beta)).toEqual([
+      "thinking-display-updates-2026-08-18",
+    ]);
   });
 });

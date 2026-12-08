@@ -224,25 +224,47 @@ function declaredCapabilityValue(
  * Beta names that must NOT be forwarded blind. Their response shape needs a
  * decoder this gateway does not have, so the request is answered locally
  * instead of streaming frames nobody can read.
+ *
+ * Currently empty: `thinking-display-updates-2026-08-18` used to live here on
+ * the theory that raw thinking increments are a shape with no decoder. Measured
+ * against the published wire docs, they are not — `updates` streams ordinary
+ * `thinking_delta` frames (empty `thinking` on the final block, like `omitted`)
+ * and the same decoder already reads them. So the value is forwarded on native
+ * Anthropic routes instead of being refused, and the set stays as the hook for
+ * a beta that really does change the frame shape.
  */
-const REJECT_UNLESS_DECLARED: ReadonlySet<string> = new Set([
-  "thinking-display-updates-2026-08-18",
-]);
+const REJECT_UNLESS_DECLARED: ReadonlySet<string> = new Set([]);
+
+/** Beta that lets `thinking.display: "updates"` stream progress text. */
+export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
 
 function targetSupports(
   beta: string,
   options: AnthropicBetaNegotiationOptions,
   capabilities: Map<string, boolean>,
 ): boolean {
+  const normalized = beta.toLowerCase();
+  // `updates` is beta-only: without the header the upstream answers the value
+  // with the same 400 as an unknown display, so the header rides whenever the
+  // body asks for it. A route that declares the capability decides; otherwise
+  // only a native Anthropic target — which accepts its own beta and streams
+  // frames this gateway already decodes — may carry it. Every other wire
+  // family hardcodes its own beta header and would 400, so those still refuse
+  // and the codec degrades the display to `summarized`.
+  if (normalized === THINKING_DISPLAY_UPDATES_BETA) {
+    const declared = declaredCapabilityValue(beta, capabilities);
+    if (declared !== undefined) return declared;
+    return options.target_provider?.toLowerCase() === "claude";
+  }
   // Subscription credentials carry no long-context credit balance: Anthropic
   // hard-429s any beta-gated 1M request, so the reference client never
   // advertises it. Unlike every other beta there is no baseline fallback — a
   // catalog must explicitly declare the capability, and only for OAuth.
-  if (beta.toLowerCase() === "context-1m-2025-08-07") {
+  if (normalized === "context-1m-2025-08-07") {
     if (!credentialSupportsOauth(options.credential_kind)) return false;
     return declaredCapabilityValue(beta, capabilities) === true;
   }
-  if (REJECT_UNLESS_DECLARED.has(beta.toLowerCase()))
+  if (REJECT_UNLESS_DECLARED.has(normalized))
     return declaredCapabilityValue(beta, capabilities) === true;
   const declared = declaredCapabilityValue(beta, capabilities);
   if (declared !== undefined) return declared;

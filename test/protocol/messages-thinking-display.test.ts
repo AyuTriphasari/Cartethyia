@@ -1,24 +1,27 @@
 /**
  * `thinking.display` on the Messages surface.
  *
- * `updates` asks the upstream to stream raw thinking increments instead of a
- * summary, under a beta (`thinking-display-updates-2026-08-18`) this gateway
- * does not negotiate. Those increments are a different response shape with no
- * decoder here, so the choice was between refusing the request and answering
- * with thinking content that arrives broken.
+ * `updates` is a beta-only value (`thinking-display-updates-2026-08-18`) that
+ * asks the upstream to stream short progress updates between tool calls instead
+ * of a reasoning summary.
  *
- * Refusing was right while the caller could change its request. A CLI that
- * sends this value unconditionally simply cannot use the endpoint at all —
- * which is how this surfaced: every request from one client failed at parse
- * with a 400, in under a second, before any provider was dialed.
+ * Two facts drive the shape of this fix, both measured rather than assumed:
+ * the display value is REJECTED by the upstream when the header does not ride
+ * with it, and the frames it produces are ordinary `thinking_delta` — the same
+ * ones this gateway already decodes. So neither "always refuse" (the old rule,
+ * which stranded a client that states the value unconditionally) nor "always
+ * forward" is right: whether the value may travel is a ROUTE fact. The parser
+ * keeps the caller's intent, and the codec decides — `updates` on a native
+ * Anthropic request, the `summarized` summary this decoder already renders on
+ * every other wire family.
  *
- * So a beta-only value now degrades to `summarized`: the caller gets readable
- * thinking rather than an error or an empty block. Two things are deliberately
- * preserved — an explicit `omitted` is still honored (degrading it to a summary
- * would show thinking the caller asked not to see), and a value that is merely
- * unknown is still rejected (degrading a typo would hide it).
+ * Two things stay deliberate: an explicit `omitted` is never turned into a
+ * summary (that would show thinking the caller asked to hide), and a merely
+ * unknown value is still refused (degrading a typo would hide it).
  */
 import { describe, expect, test } from "bun:test";
+import type { CanonicalRequest, ReasoningIntent } from "../../src/protocol/canonical-model";
+import { canonicalToClaudeMessagesPayload } from "../../src/protocol/request/messages";
 import { parseThinking } from "../../src/transport/surface/messages/parse";
 
 const MODEL = "bansos/deepseek-v4.1-flash";
@@ -28,21 +31,23 @@ function displayOf(thinking: unknown): string | null {
   return parsed?.display ?? null;
 }
 
-describe("thinking.display degradation", () => {
-  test("updates degrades to summarized instead of failing", () => {
-    // The reported failure: adaptive + updates + effort was refused outright.
-    expect(displayOf({ type: "adaptive", display: "updates" })).toBe("summarized");
+describe("thinking.display intent", () => {
+  test("a beta-only updates is kept on the intent", () => {
+    // The reported failure: adaptive + updates + effort was refused outright,
+    // and the header form of the same request named a capability no route
+    // could ever declare.
+    expect(displayOf({ type: "adaptive", display: "updates" })).toBe("updates");
   });
 
-  test("degrading keeps the requested thinking type", () => {
-    // Only the display policy degrades; adaptive must not become budget-era.
+  test("keeping the value preserves the requested thinking type", () => {
+    // Only the display policy is at stake; adaptive must not become budget-era.
     const parsed = parseThinking({ type: "adaptive", display: "updates" }, MODEL, {}, 32000);
     expect(parsed?.thinking_type).toBe("adaptive");
   });
 
   test("an explicit omitted is still honored", () => {
-    // Not inverted: `updates` asks for more thinking, so it must not degrade
-    // to the value that hides thinking.
+    // Not inverted: `updates` asks for more thinking, so it must not be
+    // rewritten to the value that hides thinking, and vice versa.
     expect(displayOf({ type: "adaptive", display: "omitted" })).toBe("omitted");
   });
 
@@ -56,7 +61,57 @@ describe("thinking.display degradation", () => {
   });
 
   test("a disabled intent that names updates still parses", () => {
-    expect(displayOf({ type: "disabled", display: "updates" })).toBe("summarized");
+    expect(displayOf({ type: "disabled", display: "updates" })).toBe("updates");
+  });
+});
+
+function requestFor(reasoning: ReasoningIntent): CanonicalRequest {
+  return {
+    model: "claude-opus-5-5",
+    messages: [{ role: "user", content: [{ kind: "text", text: "hi" }] }],
+    reasoning,
+    generation_controls: {},
+    stream: false,
+    source_surface: "messages",
+  } as CanonicalRequest;
+}
+
+function wireDisplay(reasoning: ReasoningIntent, betaTravels: boolean): unknown {
+  const payload = canonicalToClaudeMessagesPayload(requestFor(reasoning), {
+    thinkingDisplayUpdates: betaTravels,
+  });
+  return (payload["thinking"] as Record<string, unknown> | undefined)?.["display"];
+}
+
+describe("thinking.display on the wire", () => {
+  test("a native Anthropic request keeps updates", () => {
+    // The adapter adds the beta header for exactly this case, so the value the
+    // caller asked for reaches the upstream instead of a substitute.
+    expect(wireDisplay({ thinking_type: "adaptive", display: "updates" }, true)).toBe("updates");
+  });
+
+  test("a wire family without the beta degrades it to a summary", () => {
+    // Forwarding blind would be a 400 from the upstream: the value is gated.
+    expect(wireDisplay({ thinking_type: "adaptive", display: "updates" }, false)).toBe(
+      "summarized",
+    );
+  });
+
+  test("the degradation does not touch other display values", () => {
+    expect(wireDisplay({ thinking_type: "adaptive", display: "omitted" }, false)).toBe("omitted");
+    expect(wireDisplay({ thinking_type: "adaptive", display: "summarized" }, false)).toBe(
+      "summarized",
+    );
+  });
+
+  test("an absent display still defaults on an adaptive row", () => {
+    expect(wireDisplay({ thinking_type: "adaptive" }, false)).toBe("summarized");
+  });
+
+  test("a budget-era row keeps updates too when the beta travels", () => {
+    expect(
+      wireDisplay({ thinking_type: "enabled", budget_tokens: 4096, display: "updates" }, true),
+    ).toBe("updates");
   });
 });
 
@@ -130,7 +185,7 @@ describe("thinking.display rejection", () => {
   });
 
   test("an unknown value is not silently coerced", () => {
-    // The regression that matters: only the known beta-only value degrades.
+    // The regression that matters: only the known beta-only value survives.
     expect(() => parseThinking({ type: "adaptive", display: "Updates" }, MODEL, {}, 32000)).toThrow();
   });
 });
