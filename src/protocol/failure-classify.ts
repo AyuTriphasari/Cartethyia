@@ -53,7 +53,21 @@ export function classifyUpstreamFailure(error: unknown): UpstreamFailurePolicy {
   const channelBlockEvidence =
     providerCode === "11-128" &&
     (message.includes("request illegal") || message.includes("channel verification"));
-  const policyAccountEvidence = providerCode === "11140" || channelBlockEvidence;
+  // Anthropic's account verification gate: 400 `invalid_request` with the raw
+  // body "Identity verification is required to continue." Proven account-scoped
+  // (2026-12-08): the same body 400s on one pooled account while a sibling
+  // answers 200. The status alone says "provider", so the account stayed active
+  // and was dialed first on every request — a third of the traffic died on a
+  // 400 that failover fixes. Cooling the account parks it until an operator
+  // verifies it, which is the honest signal.
+  const raw = typeof error.details.raw === "string" ? error.details.raw.toLowerCase() : "";
+  const identityVerificationEvidence =
+    (message.includes("identity verification") || raw.includes("identity verification")) &&
+    (providerCode === undefined ||
+      providerCode === "invalid_request_error" ||
+      providerCode === "invalid_request");
+  const policyAccountEvidence =
+    providerCode === "11140" || channelBlockEvidence || identityVerificationEvidence;
   let scope: "network" | "account" | "provider";
   if (error.origin === "network") scope = "network";
   else if (credentialEvidence || policyAccountEvidence) scope = "account";

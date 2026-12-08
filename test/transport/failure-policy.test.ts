@@ -2308,3 +2308,39 @@ describe("upstream error passthrough (message as-is, no generalized 502)", () =>
     expect(extractUpstreamMessageText("plain upstream words")).toBe("plain upstream words");
   });
 });
+
+test("an account verification gate is account-scoped and fails over", () => {
+  // Live shape (2026-12-08): 400 invalid_request, raw body "Identity
+  // verification is required to continue." One pooled account answered it while
+  // a sibling answered 200 with the identical body. Classifying only by status
+  // made it provider-scoped, so the account stayed active, was dialed first
+  // forever, and every third request died.
+  const error = new GatewayError(
+    "invalid_request",
+    400,
+    "Identity verification is required to continue.",
+    {
+      providerCode: "invalid_request_error",
+      raw: "Identity verification is required to continue.",
+      upstreamStatus: 400,
+    },
+    "upstream",
+  );
+  const policy = classifyUpstreamFailure(error);
+  expect(policy.scope).toBe("account");
+  expect(policy.mutatesAccount).toBe(true);
+  expect(policy.retryable).toBe(true);
+});
+
+test("a plain invalid_request stays provider-scoped", () => {
+  const error = new GatewayError(
+    "invalid_request",
+    400,
+    "max_tokens: Field required.",
+    { providerCode: "invalid_request_error", raw: "max_tokens: Field required." },
+    "upstream",
+  );
+  const policy = classifyUpstreamFailure(error);
+  expect(policy.scope).toBe("provider");
+  expect(policy.mutatesAccount).toBe(false);
+});
