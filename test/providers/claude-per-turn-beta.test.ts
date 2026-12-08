@@ -57,13 +57,41 @@ describe("claude client-control betas", () => {
     expect(result.accepted).toContain("per-turn-control-2026-07-01");
   });
 
-  test("an unknown beta on the claude provider is forwarded, not refused", () => {
+  test("an unknown beta on the claude provider is dropped, not refused", () => {
+    // Measured on the live API: an unmodelled value is answered with its own
+    // 400, so forwarding it costs the whole request. Dropping it still answers
+    // the turn, and the caller sees it in `dropped`.
     const result = negotiateAnthropicBetas("some-brand-new-2026-10-01", {
       target_provider: "claude",
       credential_kind: "api_key",
       capabilities: {},
     });
-    expect(result.accepted).toContain("some-brand-new-2026-10-01");
+    expect(result.dropped).toContain("some-brand-new-2026-10-01");
+    expect(result.rejected).toHaveLength(0);
+    expect(result.header).toBeUndefined();
+  });
+
+  test("a known beta still rides and an unknown neighbour is only dropped", () => {
+    const result = negotiateAnthropicBetas("claude-code-20250219,zzz-alpha-1", {
+      target_provider: "claude",
+      credential_kind: "api_key",
+      capabilities: {},
+    });
+    expect(result.accepted).toEqual(["claude-code-20250219"]);
+    expect(result.dropped).toEqual(["zzz-alpha-1"]);
+    expect(result.header).toBe("claude-code-20250219");
+  });
+
+  test("one unmodelled name does not drop a known neighbour", () => {
+    // Dispatch must never be all-or-nothing on a header the upstream validates
+    // value by value.
+    const result = negotiateAnthropicBetas("zzz-alpha-1,interleaved-thinking-2025-05-14", {
+      target_provider: "claude",
+      credential_kind: "oauth",
+      capabilities: {},
+    });
+    expect(result.accepted).toContain("interleaved-thinking-2025-05-14");
+    expect(result.header).not.toContain("zzz-alpha-1");
   });
 
   test("display-updates is accepted on a native Anthropic target", () => {

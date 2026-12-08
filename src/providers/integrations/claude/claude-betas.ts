@@ -10,7 +10,7 @@ export type AnthropicBetaUnsupportedPolicy = "drop" | "reject";
 interface AnthropicBetaDowngrade {
   readonly beta: string;
   readonly capability: string;
-  readonly reason: "target_capability_missing" | "credential_mismatch";
+  readonly reason: "target_capability_missing" | "credential_mismatch" | "unknown_beta_dropped";
 }
 
 /** Result of independently negotiating every requested beta value. */
@@ -296,6 +296,24 @@ export function negotiateAnthropicBetas(
   const rejected: AnthropicBetaDowngrade[] = [];
 
   for (const beta of requested) {
+    // An unknown name on the official endpoint used to be FORWARDED, on the
+    // theory that Anthropic is the authority on its own betas. Measured twice
+    // against the live API, it is not: an unrecognised value is answered with
+    // `400 invalid_request "Unexpected value(s) ... for the anthropic-beta
+    // header"`. Forwarding therefore costs the whole request, while dropping
+    // costs only a behavior we have not modelled yet — and the caller still
+    // gets a served turn. A name in the table stays accepted on a Claude
+    // target, so nothing the gateway knows is lost.
+    if (aliasesFor(beta).length === 0 && options.target_provider?.toLowerCase() === "claude") {
+      const entry: AnthropicBetaDowngrade = {
+        beta,
+        capability: capabilityName(beta),
+        reason: "unknown_beta_dropped",
+      };
+      dropped.push(beta);
+      downgraded.push(entry);
+      continue;
+    }
     if (targetSupports(beta, options, capabilities)) {
       accepted.push(beta);
       continue;
