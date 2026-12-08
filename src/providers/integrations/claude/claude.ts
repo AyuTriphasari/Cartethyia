@@ -216,6 +216,12 @@ export class ClaudeAdapter implements ProviderAdapter {
       request.reasoning !== undefined &&
       request.reasoning.thinking_type !== "disabled";
     const hasTools = requestHasClaudeTools(request);
+    // `thinking.display: "updates"` is beta-only: the upstream 400s the value
+    // without `thinking-display-updates-2026-08-18` on the request, so the
+    // header is negotiated from the body here rather than trusting the caller
+    // to have sent it. The value also survives into the payload only on this
+    // adapter (see `thinkingDisplayUpdates`).
+    const displayUpdates = request.reasoning?.display === "updates";
     const cliVersion = getClaudeCliVersion();
     const sdkVersion = getClaudeSdkVersion();
     const headerOptions: ClaudeHeaderOptions = {
@@ -226,6 +232,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       target_provider: "claude",
       has_thinking: hasThinking,
       has_tools: hasTools,
+      display_updates: displayUpdates,
       stream: request.stream,
       cli_version: cliVersion,
       sdk_version: sdkVersion,
@@ -272,7 +279,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     // `temperature: 0.2` itself.
     const payload = canonicalToClaudeMessagesPayload(
       applyParamQuirks(request, candidate.provider_id, candidate.wire_family),
-      { isOAuth: isClaudeCodeOAuth },
+      { isOAuth: isClaudeCodeOAuth, thinkingDisplayUpdates: displayUpdates },
     );
     if (isClaudeCodeOAuth) {
       // Session attribution follows the reference rules: a valid caller id

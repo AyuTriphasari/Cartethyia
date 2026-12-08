@@ -7,7 +7,7 @@
  * projection (canonical content part → Claude wire block) lives in
  * `messages-parts.ts`.
  */
-import { allParts, type CanonicalRequest, type ContentPart } from "../canonical-model";
+import { allParts, type CanonicalRequest, type ContentPart, type ReasoningIntent } from "../canonical-model";
 import type { DialectPolicy } from "../translation/dialect/types";
 import { buildAnthropicThinkingPayload } from "../../protocol/reasoning";
 import { anthropicCacheControl } from "../../protocol/translation/cache-controls";
@@ -44,6 +44,23 @@ import { partToClaudeBlock, type ClaudePartContext } from "./messages-parts";
  * the field). Explicit and warned at the call site — never silent.
  */
 export const ANTHROPIC_DEFAULT_MAX_TOKENS = WIRE_TOKEN_BOUNDS["messages"]?.defaultMaxTokens ?? 4_096;
+
+/**
+ * `thinking.display` as this wire may actually carry it.
+ *
+ * The caller's `updates` is a beta-gated value: sent on a request whose header
+ * does not name `thinking-display-updates-2026-08-18`, the upstream answers a
+ * 400 identical to an unknown display value. Only a route that forwards that
+ * beta (the native Claude adapter) may keep the value; everywhere else it
+ * degrades to the summary stream those routes already produce, so the caller
+ * still gets readable thinking instead of an error.
+ */
+function wireThinkingDisplay(
+  display: ReasoningIntent["display"],
+  updatesAccepted: boolean,
+): ReasoningIntent["display"] {
+  return display === "updates" && !updatesAccepted ? "summarized" : display;
+}
 
 function canonicalToolChoice(value: CanonicalRequest["tool_choice"]): unknown {
   if (value === undefined) return undefined;
@@ -198,6 +215,15 @@ export function canonicalToClaudeMessagesPayload(
     dialectPolicy?: DialectPolicy;
     thinking?: ThinkingConfig;
     maxOutputTokens?: number;
+    /**
+     * Whether this route negotiates `thinking-display-updates-2026-08-18`.
+     *
+     * Only the native Claude adapter sets it: it forwards the beta whenever the
+     * body asks for `updates`. Every other Anthropic-wire integration hardcodes
+     * its own beta header, which does not cover the value, so the codec
+     * degrades it there instead of shipping a request the upstream 400s.
+     */
+    thinkingDisplayUpdates?: boolean;
   } = {},
 ): ClaudeWireObject {
   const seen = new Map<string, number>();
@@ -326,6 +352,12 @@ export function canonicalToClaudeMessagesPayload(
     });
   }
   const thinkingEnabled = isThinkingEnabled(request);
+  // One resolved display policy for every branch below: `updates` survives only
+  // where the beta travels with the request.
+  const resolvedDisplay = wireThinkingDisplay(
+    request.reasoning?.display,
+    options.thinkingDisplayUpdates === true,
+  );
   // Real ceilings (P2-12): an impossible thinking budget surfaces as a typed
   // local 400 instead of an over-ceiling max_tokens that 400s opaquely upstream.
   // Non-OAuth caps at the model's catalog output limit (when known) so the
@@ -490,7 +522,10 @@ export function canonicalToClaudeMessagesPayload(
     // `type: "enabled"` with a `budget_tokens` derived from the level. A
     // canonical `thinking_type` of `disabled` is honored as-is (reasoning off).
     if (request.reasoning.thinking_type === "disabled") {
-      payload.thinking = buildAnthropicThinkingPayload(request.reasoning);
+      payload.thinking = buildAnthropicThinkingPayload({
+        ...request.reasoning,
+        ...(resolvedDisplay === undefined ? {} : { display: resolvedDisplay }),
+      });
     } else if (adaptiveThinking) {
       // Adaptive thinking carries no budget; the effort below is the control.
       // Starting with Opus 4.7 and the 5-series, adaptive thinking content is
@@ -500,7 +535,7 @@ export function canonicalToClaudeMessagesPayload(
       const { budget_tokens: _dropBudget, ...adaptiveIntent } = request.reasoning;
       payload.thinking = buildAnthropicThinkingPayload({
         ...adaptiveIntent,
-        display: request.reasoning.display ?? "summarized",
+        display: resolvedDisplay ?? "summarized",
         thinking_type: "adaptive",
       });
       const supplied = controls["extension:context_management"];
@@ -510,6 +545,7 @@ export function canonicalToClaudeMessagesPayload(
     } else {
       payload.thinking = buildAnthropicThinkingPayload({
         ...request.reasoning,
+        ...(resolvedDisplay === undefined ? {} : { display: resolvedDisplay }),
         thinking_type: "enabled",
         ...(effectiveBudgetTokens === undefined ? {} : { budget_tokens: effectiveBudgetTokens }),
       });

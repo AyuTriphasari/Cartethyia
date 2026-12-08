@@ -282,16 +282,19 @@ export function parseThinking(
       )}`,
     );
   }
-  // A beta-only value degrades to the summary this gateway can decode, so the
-  // request proceeds instead of failing on a display policy alone. `summarized`
-  // rather than `omitted`: `updates` asks for *more* thinking than the default,
-  // so degrading it to the value that hides thinking would invert the caller's
-  // intent. An explicit `omitted` is still honored.
+  // A beta-only value is kept on the canonical intent rather than rewritten
+  // here: whether the wire can carry it is a route fact, not a request fact.
+  // The codec decides — `updates` rides a native Anthropic request (the beta
+  // header is added there) and degrades to `summarized` on any other wire
+  // family, which would 400 on a value its hardcoded beta does not cover.
+  // `summarized` rather than `omitted` on that degradation: `updates` asks for
+  // *more* thinking than the default, so degrading to the value that hides
+  // thinking would invert the caller's intent. An explicit `omitted` is kept.
   const displayValue =
-    display === "omitted"
-      ? "omitted"
-      : display === "summarized" || BETA_ONLY_THINKING_DISPLAY_VALUES.has(String(display))
-        ? "summarized"
+    display === "omitted" || display === "summarized"
+      ? display
+      : BETA_ONLY_THINKING_DISPLAY_VALUES.has(String(display))
+        ? ("updates" as const)
         : undefined;
   const prefixMismatch = prefixMismatchBehavior(thinking.block_binding);
   if (type === "disabled") {

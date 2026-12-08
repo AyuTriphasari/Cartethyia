@@ -3,7 +3,7 @@ import type { CredentialKind } from "../../provider-contracts";
 import { HEADER_CONTROL as CONTROL_CHARACTERS } from "../../../security/outbound-headers";
 import { filterClaudeCustomHeaders } from "../shared/claude-messages";
 import { CLAUDE_CODE_SDK_VERSION, CLAUDE_CODE_VERSION } from "./claude-fingerprint";
-import { assertAnthropicBetaNegotiation, negotiateAnthropicBetas, parseAnthropicBeta, type AnthropicBetaInput, type AnthropicBetaNegotiation, type AnthropicBetaUnsupportedPolicy } from "./claude-betas";
+import { assertAnthropicBetaNegotiation, negotiateAnthropicBetas, parseAnthropicBeta, THINKING_DISPLAY_UPDATES_BETA, type AnthropicBetaInput, type AnthropicBetaNegotiation, type AnthropicBetaUnsupportedPolicy } from "./claude-betas";
 import { stainlessArch, stainlessOs } from "../../operations/cli-platform";
 
 function invalidHeader(
@@ -41,6 +41,8 @@ export interface ClaudeHeaderOptions {
   readonly has_thinking?: boolean;
   /** Whether the request declares tools or continues a tool-call turn (selects the agent vs. utility the assistant beta profile). */
   readonly has_tools?: boolean;
+  /** Whether the body asks for `thinking.display: "updates"` (gates its beta). */
+  readonly display_updates?: boolean;
   /** Whether the request is streaming (affects Accept negotiation for non-OAuth). */
   readonly stream?: boolean;
   /** Resolved CLI version, overriding the static fingerprint when provided. */
@@ -139,11 +141,32 @@ function buildClaudeCodeBetas(
   return betas;
 }
 
+/**
+ * Adds the display-updates beta when the body asks for `updates`.
+ *
+ * The value is rejected upstream without the header, and a caller that states
+ * it in the body has no reason to know that — Claude Code itself sends both
+ * halves. Appending here (rather than after negotiation) keeps the beta inside
+ * the same accept/reject pass as every other value, so a route that cannot
+ * carry it still downgrades or refuses through one code path.
+ */
+function withDisplayUpdates(
+  betas: readonly string[],
+  displayUpdates: boolean,
+): readonly string[] {
+  if (!displayUpdates) return betas;
+  const wanted = THINKING_DISPLAY_UPDATES_BETA.toLowerCase();
+  return betas.some((beta) => beta.toLowerCase() === wanted)
+    ? betas
+    : [...betas, THINKING_DISPLAY_UPDATES_BETA];
+}
+
 function defaultBetaInput(
   credentialKind: CredentialKind,
   requested: AnthropicBetaInput | null,
   hasThinking = false,
   hasTools = false,
+  displayUpdates = false,
 ): readonly string[] {
   const values = parseAnthropicBeta(requested);
   if (credentialKind === "oauth" || credentialKind === "scoped_access_token") {
@@ -151,9 +174,9 @@ function defaultBetaInput(
     // Deduplicate while preserving order: base first, then caller extras not already present
     const seen = new Set(base.map((b) => b.toLowerCase()));
     const extras = values.filter((v) => !seen.has(v.toLowerCase()));
-    return [...base, ...extras];
+    return withDisplayUpdates([...base, ...extras], displayUpdates);
   }
-  return values;
+  return withDisplayUpdates(values, displayUpdates);
 }
 function standardClaudeHeaders(
   secret: Uint8Array | undefined,
@@ -181,6 +204,7 @@ function standardClaudeHeaders(
     options.anthropic_beta,
     options.has_thinking ?? false,
     options.has_tools ?? false,
+    options.display_updates ?? false,
   );
   const negotiationOptions = {
     unsupported: options.unsupported_beta_policy ?? "reject",

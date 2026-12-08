@@ -62,6 +62,26 @@ export const ANTHROPIC_BETA_CAPABILITIES: Readonly<Record<string, readonly strin
     "task-budgets-2026-03-13": ["task_budgets", "budgets"],
     "server-side-fallback-2026-06-01": ["server_side_fallback", "fallback"],
     "fallback-credit-2026-06-01": ["fallback_credit", "fallback-credit", "credit.fallback"],
+    // Claude Code's mid-conversation / per-turn control family (measured on
+    // client 2.1.278-2.1.281): each one gates a body half — a `role: "system"`
+    // message carrying `output_config`, tool_additions/removals, or timing.
+    // Current builds send them unconditionally, so an unknown name is a hard
+    // 400 on every agent turn before any provider is dialed.
+    "per-turn-control-2026-07-01": ["per_turn_control", "messages.per_turn_control"],
+    "per-message-effort-2026-07-01": ["per_turn_control", "messages.per_turn_control"],
+    "mid-conversation-output-config-2026-07-01": [
+      "mid_conversation_output_config",
+      "per_turn_control",
+    ],
+    "mid-conversation-effort-2026-08-01": ["mid_conversation_output_config", "per_turn_control"],
+    "mid-conversation-tool-changes-2026-07-01": [
+      "mid_conversation_tool_changes",
+      "messages.mid_conversation_tool_changes",
+    ],
+    "timing-2026-09-09": ["timing", "output_config.timing"],
+    "dangerous-tool-use-2026-09-03": ["dangerous_tool_use", "tools.dangerous"],
+    "thinking-display-updates-2026-08-18": ["thinking_display_updates", "thinking.display.updates"],
+    "afk-mode-2026-01-31": ["afk_mode"],
   });
 
 const BETA_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -137,10 +157,30 @@ function credentialSupportsOauth(kind: CredentialKind | undefined): boolean {
   return kind === "oauth" || kind === "scoped_access_token";
 }
 
+/**
+ * Betas the Claude Code client sends unconditionally on official-endpoint
+ * traffic. They gate a body half the gateway already forwards (a `role:
+ * "system"` message carrying `output_config`, `tool_addition`/`tool_removal`
+ * blocks, `output_config.timing`), so there is nothing for a route to opt into:
+ * refusing them fails every agent turn of a current build — 188 requests in
+ * six hours before this list existed.
+ */
+const CLAUDE_CLIENT_CONTROL_BETAS: ReadonlySet<string> = new Set([
+  "per-turn-control-2026-07-01",
+  "per-message-effort-2026-07-01",
+  "mid-conversation-output-config-2026-07-01",
+  "mid-conversation-effort-2026-08-01",
+  "mid-conversation-tool-changes-2026-07-01",
+  "timing-2026-09-09",
+  "afk-mode-2026-01-31",
+]);
+
 function baselineSupports(beta: string, options: AnthropicBetaNegotiationOptions): boolean {
   const normalized = beta.toLowerCase();
   if (normalized === "oauth-2025-04-20") return credentialSupportsOauth(options.credential_kind);
   if (normalized === "claude-code-20250219")
+    return options.target_provider?.toLowerCase() === "claude";
+  if (CLAUDE_CLIENT_CONTROL_BETAS.has(normalized))
     return options.target_provider?.toLowerCase() === "claude";
   // Claude Code OAuth fingerprint betas are baseline-supported when using OAuth
   // against the official Anthropic endpoint — the reference sends them unconditionally
@@ -180,22 +220,61 @@ function declaredCapabilityValue(
   return capabilities.get(canonicalCapabilityName(declaredKey));
 }
 
+/**
+ * Beta names that must NOT be forwarded blind. Their response shape needs a
+ * decoder this gateway does not have, so the request is answered locally
+ * instead of streaming frames nobody can read.
+ *
+ * Currently empty: `thinking-display-updates-2026-08-18` used to live here on
+ * the theory that raw thinking increments are a shape with no decoder. Measured
+ * against the published wire docs, they are not — `updates` streams ordinary
+ * `thinking_delta` frames (empty `thinking` on the final block, like `omitted`)
+ * and the same decoder already reads them. So the value is forwarded on native
+ * Anthropic routes instead of being refused, and the set stays as the hook for
+ * a beta that really does change the frame shape.
+ */
+const REJECT_UNLESS_DECLARED: ReadonlySet<string> = new Set([]);
+
+/** Beta that lets `thinking.display: "updates"` stream progress text. */
+export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
+
 function targetSupports(
   beta: string,
   options: AnthropicBetaNegotiationOptions,
   capabilities: Map<string, boolean>,
 ): boolean {
+  const normalized = beta.toLowerCase();
+  // `updates` is beta-only: without the header the upstream answers the value
+  // with the same 400 as an unknown display, so the header rides whenever the
+  // body asks for it. A route that declares the capability decides; otherwise
+  // only a native Anthropic target — which accepts its own beta and streams
+  // frames this gateway already decodes — may carry it. Every other wire
+  // family hardcodes its own beta header and would 400, so those still refuse
+  // and the codec degrades the display to `summarized`.
+  if (normalized === THINKING_DISPLAY_UPDATES_BETA) {
+    const declared = declaredCapabilityValue(beta, capabilities);
+    if (declared !== undefined) return declared;
+    return options.target_provider?.toLowerCase() === "claude";
+  }
   // Subscription credentials carry no long-context credit balance: Anthropic
   // hard-429s any beta-gated 1M request, so the reference client never
   // advertises it. Unlike every other beta there is no baseline fallback — a
   // catalog must explicitly declare the capability, and only for OAuth.
-  if (beta.toLowerCase() === "context-1m-2025-08-07") {
+  if (normalized === "context-1m-2025-08-07") {
     if (!credentialSupportsOauth(options.credential_kind)) return false;
     return declaredCapabilityValue(beta, capabilities) === true;
   }
+  if (REJECT_UNLESS_DECLARED.has(normalized))
+    return declaredCapabilityValue(beta, capabilities) === true;
   const declared = declaredCapabilityValue(beta, capabilities);
   if (declared !== undefined) return declared;
-  return baselineSupports(beta, options);
+  if (baselineSupports(beta, options)) return true;
+  // An unknown name on the official endpoint is FORWARDED: Anthropic is the
+  // authority on its own betas, and a local whitelist is always one Claude Code
+  // release behind (`dangerous-tool-use-2026-09-03`, `per-turn-control-*` before
+  // it) — every lag was a hard 400 on traffic the upstream serves. A beta the
+  // upstream really does not know answers its own clear 400 one hop later.
+  return options.target_provider?.toLowerCase() === "claude";
 }
 
 /**
