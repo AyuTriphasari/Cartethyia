@@ -79,7 +79,10 @@ export const FRONTIER_CAPABILITIES = {
   xai: {
     endpointPathsByWireFamily: { responses: "/responses" },
     loadAdapter: async () => (await import("../integrations/xai/xai")).xaiAdapter,
-    loadModels: async () => (await import("../integrations/xai/xai")).XAI_MODELS,
+    loadModels: async () => {
+      const { XAI_MODELS, XAI_IMAGE_MODELS } = await import("../integrations/xai/xai");
+      return [...XAI_MODELS, ...XAI_IMAGE_MODELS];
+    },
     loadAuthentication: oauthCapability(() => import("../integrations/xai/xai-oauth"), "xaiOAuthClient", { withRefresher: true }),
     loadModelDiscovery: discoveryCapability(
       () => import("../integrations/xai/xai-discovery"),

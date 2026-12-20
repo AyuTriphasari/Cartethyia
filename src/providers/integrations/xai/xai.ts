@@ -18,6 +18,7 @@ import type { CanonicalRequest } from "../../../protocol/canonical-model";
 import type { ProviderAdapter, ProviderDispatchContext } from "../../provider-contracts";
 import { providerBaseUrl } from "../../provider-metadata";
 import { getGrokVersion } from "../../operations/client-versions";
+import { defineModel } from "../../provider-model-definition";
 import type { ModelDefinition } from "../../provider-model-definition";
 
 export const XAI_PROVIDER_ID = "xai" as const;
@@ -93,6 +94,30 @@ export const XAI_MODELS: readonly ModelDefinition[] = ([
   ["grok-4.3", 1_000_000, 64_000],
   ["grok-build", 512_000, 64_000],
 ] as const satisfies readonly XaiCatalogRow[]).map(xaiModel);
+
+/**
+ * xAI image-generation lineup, served by `POST /v1/images/generations`
+ * (`https://api.x.ai/v1/images/generations`), not by the chat/responses wire.
+ *
+ * Discovery from the account's `/v1/models` lists these ids as plain chat rows,
+ * so an image request resolved to an `llm` candidate and the native image route
+ * answered `no eligible route serves the 'imageGeneration' service`. These rows
+ * declare the native service; the shared OpenAI-compatible adapter posts the
+ * body to the candidate's own endpoint path when it has no bespoke image codec.
+ */
+export const XAI_IMAGE_MODELS: readonly ModelDefinition[] = [
+  "grok-imagine-image",
+  "grok-imagine-image-2.0",
+].map((id) =>
+  defineModel({
+    id,
+    providerId: XAI_PROVIDER_ID,
+    endpoint: "/images/generations",
+    serviceKind: "imageGeneration",
+    output: ["image"],
+    toolCall: false,
+  }),
+);
 
 const xaiConfig = withBearerAuthentication({
   provider_id: XAI_PROVIDER_ID,
