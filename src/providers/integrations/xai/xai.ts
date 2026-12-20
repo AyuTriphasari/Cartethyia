@@ -15,7 +15,7 @@
  */
 import { OpenAICompatibleAdapter, withBearerAuthentication } from "../../adapters/compatible-adapter";
 import type { CanonicalRequest } from "../../../protocol/canonical-model";
-import type { ProviderAdapter, ProviderDispatchContext } from "../../provider-contracts";
+import type { ProviderAdapter, ProviderDispatchContext, ProviderDispatchTarget } from "../../provider-contracts";
 import { providerBaseUrl } from "../../provider-metadata";
 import { getGrokVersion } from "../../operations/client-versions";
 import { defineModel } from "../../provider-model-definition";
@@ -141,11 +141,71 @@ export const XAI_VIDEO_MODELS: readonly ModelDefinition[] = [
   }),
 );
 
+/**
+ * OpenAI `size` → xAI `aspect_ratio` (and `resolution`) for the images endpoint.
+ *
+ * xAI's `/v1/images/generations` never reads OpenAI's `size`: the ratio comes
+ * from `aspect_ratio` (1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 2:1, 1:2, …; `auto`
+ * when omitted) and the long edge from `resolution` (`1k` default, `2k`).
+ * A request that only sends `size` therefore lands on the model default and
+ * every studio image came back 3:4. The OpenAI-compatible sizes the studio
+ * offers map onto the closest published ratio; anything unrecognised is left
+ * untouched.
+ */
+const XAI_ASPECT_BY_SIZE: Readonly<Record<string, string>> = Object.freeze({
+  "256x256": "1:1",
+  "512x512": "1:1",
+  "1024x1024": "1:1",
+  "1024x1792": "9:16",
+  "1792x1024": "16:9",
+});
+
+/**
+ * OpenAI `quality` → xAI `quality` (`low` | `medium` | `auto`). xAI rejects the
+ * OpenAI vocabulary (`standard`/`hd`): a request carrying it comes back as a
+ * plain-text error the sender cannot parse. The studio's `standard` is the
+ * endpoint default, so it drops to `auto`; `hd` pins `medium`.
+ */
+const XAI_QUALITY_BY_OPENAI: Readonly<Record<string, string | undefined>> = Object.freeze({
+  standard: undefined,
+  auto: undefined,
+  hd: "medium",
+  high: "medium",
+  low: "low",
+  medium: "medium",
+});
+
+function normalizeXaiNativePayload(
+  body: Record<string, unknown>,
+  candidate: ProviderDispatchTarget,
+): Record<string, unknown> {
+  const endpoint = candidate.endpoint_path ?? "";
+  if (!endpoint.includes("/images/generations")) return body;
+  const next: Record<string, unknown> = { ...body };
+  if (typeof next.quality === "string" && Object.prototype.hasOwnProperty.call(XAI_QUALITY_BY_OPENAI, next.quality)) {
+    const mapped = XAI_QUALITY_BY_OPENAI[next.quality];
+    if (mapped === undefined) delete next.quality;
+    else next.quality = mapped;
+  }
+  if (next.aspect_ratio === undefined) {
+    const size = typeof next.size === "string" ? next.size.trim() : "";
+    const aspect = XAI_ASPECT_BY_SIZE[size];
+    if (aspect !== undefined) {
+      next.aspect_ratio = aspect;
+      delete next.size;
+      const [width, height] = size.split("x").map(Number);
+      if (Math.max(width ?? 0, height ?? 0) >= 1792) next.resolution = "2k";
+    }
+  }
+  return next;
+}
+
 const xaiConfig = withBearerAuthentication({
   provider_id: XAI_PROVIDER_ID,
   base_url: XAI_BASE_URL,
   endpoint_paths_by_wire_family: { responses: XAI_RESPONSES_PATH },
   prePayload: normalizeXaiPayload,
+  nativePayload: normalizeXaiNativePayload,
   // xAI gates on the CLI client identity the same way the Grok Build surface
   // does; the version is resolved from its published client, not invented.
   buildExtraHeaders: (_context: ProviderDispatchContext, _request?: CanonicalRequest) => {

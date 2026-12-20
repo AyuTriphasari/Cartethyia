@@ -17,6 +17,7 @@ import { resolveDialect } from "../../protocol/translation/dialect/resolver";
 import { resolveThinkingForModel } from "../../protocol/translation/dialect/thinking-ladder";
 import type { DialectPolicy } from "../../protocol/translation/dialect/types";
 import { postUpstreamJson } from "../../protocol/upstream/post-json";
+import { abortGatewayError, createUpstreamDeadlineLifecycle } from "../operations/upstream-deadline";
 import { gzipSync } from "node:zlib";
 import { GATEWAY_USER_AGENT } from "../operations/gateway-user-agent";
 import { resolvePromptCacheKey } from "../operations/session-resolution";
@@ -179,6 +180,18 @@ export interface OpenAICompatibleAdapterConfig {
     candidate: ProviderDispatchTarget,
     context: ProviderDispatchContext,
   ) => void;
+  /**
+   * Native-service payload hook: applied to the opaque body a native route
+   * (`/v1/images/generations`, …) forwards, before it is posted to the
+   * candidate's own `endpoint_path`. `prePayload` never sees these bodies —
+   * they are not chat-shaped. Provider wire quirks that only exist on a native
+   * surface (xAI ignoring OpenAI's `size` and reading `aspect_ratio`) belong here.
+   */
+  readonly nativePayload?: (
+    body: Record<string, unknown>,
+    candidate: ProviderDispatchTarget,
+    context: ProviderDispatchContext,
+  ) => Record<string, unknown>;
   /** Transport injection for tests; defaults to global fetch. */
   readonly fetch?: typeof fetch;
 }
@@ -474,7 +487,8 @@ export class OpenAICompatibleAdapter extends BaseProviderAdapter {
         : "/v1/systemone";
     const fetchUrl = joinUrl(this.config.base_url, endpointPath);
     const outboundFetch = context.outbound_fetch ?? this.config.fetch ?? globalThis.fetch;
-    const upstream = await postUpstreamJson(fetchUrl, headers, body, context, outboundFetch);
+    const payload = this.config.nativePayload ? this.config.nativePayload(body, candidate, context) : body;
+    const upstream = await postUpstreamJson(fetchUrl, headers, payload, context, outboundFetch);
     upstream.release();
     return upstream.res;
   }
@@ -486,6 +500,40 @@ export class OpenAICompatibleAdapter extends BaseProviderAdapter {
     context: ProviderDispatchContext,
   ): Promise<Response> {
     return this.dispatchNativeService(body, candidate, context);
+  }
+
+  /**
+   * `GET {base_url}{collection}/{id}` — the status half of a generated video.
+   *
+   * The candidate's `endpoint_path` names the submit path (`/videos/generations`
+   * on xAI and the OpenAI-style video gateways); the status document hangs off
+   * the same collection with the id as the final segment. The provider's own
+   * JSON is returned untouched.
+   */
+  async retrieveVideo(
+    videoId: string,
+    candidate: ProviderDispatchTarget,
+    context: ProviderDispatchContext,
+  ): Promise<Response> {
+    const headers = await this.prepareHeaders(context, NATIVE_HEADER_REQUEST, candidate);
+    const endpointPath =
+      candidate.endpoint_path && candidate.endpoint_path.length > 0
+        ? candidate.endpoint_path
+        : "/videos/generations";
+    const collection = endpointPath.replace(/\/generations\/?$/, "");
+    const fetchUrl = joinUrl(this.config.base_url, `${collection}/${encodeURIComponent(videoId)}`);
+    const outboundFetch = context.outbound_fetch ?? this.config.fetch ?? globalThis.fetch;
+    const lifecycle = createUpstreamDeadlineLifecycle(context);
+    try {
+      const res = await outboundFetch(fetchUrl, { method: "GET", headers, signal: lifecycle.signal });
+      lifecycle.release();
+      return res;
+    } catch (error: unknown) {
+      lifecycle.release();
+      const abortError = abortGatewayError(lifecycle, error, context.abort_signal);
+      if (abortError) throw abortError;
+      throw error;
+    }
   }
 
   protected async *transformStream(

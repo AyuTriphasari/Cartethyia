@@ -35,6 +35,7 @@ import {
 } from "./native-shared";
 
 import type { GatewayHandlerDeps } from "./handler-deps";
+import { parseModelReference } from "../routing/candidate-index";
 import { rememberGrokRateLimit } from "../../providers/integrations/grok/grok-ratelimit-store";
 import { readGrokRateLimitHeaders } from "../../providers/integrations/grok/grok-ratelimit";
 
@@ -392,6 +393,89 @@ export function createImageGenerationHandler(deps: GenerationHandlerDeps) {
 /** `POST /v1/videos/generations`. */
 export function createVideoGenerationHandler(deps: GenerationHandlerDeps) {
   return createGenerationHandler("videoGeneration", deps);
+}
+
+/**
+ * `GET /v1/videos/:id` — the poll half of `POST /v1/videos/generations`.
+ *
+ * The submit route returns whatever the provider answered (xAI: a bare
+ * `{request_id}`), so a caller needs the provider's own status document to
+ * learn whether the clip is ready and where it lives. The retrieve request
+ * carries no model: `?model=provider/model` narrows the candidates, otherwise
+ * every `videoGeneration` route is tried in snapshot order until one answers a
+ * 2xx (a provider that does not know the id answers 404 and is skipped).
+ */
+export function createVideoRetrieveHandler(deps: GenerationHandlerDeps) {
+  return async ({
+    request,
+    params,
+  }: {
+    request: Request;
+    params?: Record<string, string> | undefined;
+  }): Promise<Response> => {
+    const state = deps.stateStore.require(request);
+    const authorization = state.authorization;
+    if (!authorization) {
+      throw new GatewayError("invalid_request", 400, "authentication required (request {requestId})");
+    }
+    const videoId = (params?.id ?? "").trim();
+    if (videoId === "") {
+      throw new GatewayError("invalid_request", 400, "a video id is required (request {requestId})");
+    }
+    const requestedModel = (new URL(request.url).searchParams.get("model") ?? "").trim();
+    const parsed = requestedModel === "" ? undefined : parseModelReference(requestedModel);
+    const snapshotService = deps.snapshotService;
+    if (!snapshotService) throw new GatewayError("internal_error", 500, "route snapshot unavailable (request {requestId})");
+    const snapshot = await snapshotService.getSnapshot();
+    const inboundHeaders: Record<string, string> = {};
+    request.headers.forEach((value, name) => {
+      inboundHeaders[name.toLowerCase()] = value;
+    });
+    const tried = new Set<string>();
+    for (const candidate of snapshot.candidates) {
+      if ((candidate.service_kind ?? "llm") !== "videoGeneration") continue;
+      if (candidate.tenant_id != null && candidate.tenant_id !== authorization.tenantId) continue;
+      if (parsed !== undefined) {
+        const matches =
+          parsed.providerId === null
+            ? candidate.model_id === parsed.modelId
+            : candidate.provider_id === parsed.providerId && candidate.model_id === parsed.modelId;
+        if (!matches) continue;
+      }
+      if (candidate.cooldown_kind === "hard") continue;
+      if (tried.has(candidate.provider_id)) continue;
+      tried.add(candidate.provider_id);
+      const adapter = await deps.resolveProviderAdapter?.(candidate.provider_id);
+      if (!adapter || typeof adapter.retrieveVideo !== "function") continue;
+      const credential = await resolveAttemptCredential(deps, candidate);
+      const target: ProviderDispatchTarget = {
+        provider_id: candidate.provider_id as ProviderAdapter["provider_id"],
+        model_id: candidate.model_id,
+        wire_family: candidate.wire_family,
+        ...(candidate.output_limit == null ? {} : { output_limit: candidate.output_limit }),
+        endpoint_path: candidate.endpoint,
+        capabilities: candidate.capability_profile,
+      };
+      const context = {
+        credential,
+        deadline: state.deadlineMs,
+        abort_signal: state.abortController.signal,
+        request_headers: inboundHeaders,
+        ...(candidate.user_agent === undefined ? {} : { user_agent: candidate.user_agent }),
+        ...networkFetchContext(deps, undefined, authorization.tenantId),
+      };
+      const res = await adapter.retrieveVideo(videoId, target, context);
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.ok || !contentType.includes("application/json")) continue;
+      const parsedBody: unknown = await res.json();
+      const payload =
+        typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody)
+          ? { provider: candidate.provider_id, model: candidate.model_id, ...(parsedBody as Record<string, unknown>) }
+          : { provider: candidate.provider_id, model: candidate.model_id, data: [parsedBody] };
+      return jsonResponse(payload, 200, state.requestId);
+    }
+    throw new GatewayError("not_found", 404, `no video route recognises "${videoId}" (request {requestId})`);
+  };
 }
 
 /**

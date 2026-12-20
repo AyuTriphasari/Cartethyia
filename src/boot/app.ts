@@ -43,6 +43,7 @@ import {
   createEmbeddingHandler,
   createImageGenerationHandler,
   createVideoGenerationHandler,
+  createVideoRetrieveHandler,
 } from "../transport/dispatch/generation";
 import { createTokenCountHandler } from "../transport/dispatch/token-count";
 
@@ -550,6 +551,7 @@ export function createGatewayApp(deps: GatewayAppDeps) {
     // Mounted with no model behind it on purpose: the surface exists so it can
     // be finished when an upstream is known, rather than 404ing like a typo.
     const handleVideoGeneration = createVideoGenerationHandler(generationDeps);
+    const handleVideoRetrieve = createVideoRetrieveHandler(generationDeps);
     // Passthrough surfaces: routed and accounted for, but never interpreted.
     // No bundled adapter implements embeddings or audio, and inventing a wire
     // for them would be a guess; what these need to be useful is the route, the
@@ -578,6 +580,7 @@ export function createGatewayApp(deps: GatewayAppDeps) {
         routes.post("/search", handleWebsearch);
         routes.post("/images/generations", handleImageGeneration);
         routes.post("/videos/generations", handleVideoGeneration);
+        routes.get("/videos/:id", handleVideoRetrieve);
         routes.post("/embeddings", handleEmbedding);
         routes.post("/audio/transcriptions", handleAudioTranscription);
         routes.post("/audio/speech", handleAudioSpeech);

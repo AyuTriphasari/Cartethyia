@@ -376,6 +376,18 @@ export interface ProviderAdapter {
     context: ProviderDispatchContext,
   ): Promise<Record<string, unknown>>;
   /**
+   * Optional native video-status capability for `GET /v1/videos/:id`, the poll
+   * half of {@link generateVideo}. Returns the provider's own status document
+   * verbatim (xAI: `{status, video: {url}}`); the gateway does not interpret
+   * it. Optional for the same reason as {@link generateVideo}: an adapter that
+   * does not implement it cannot serve the retrieve route.
+   */
+  retrieveVideo?(
+    videoId: string,
+    candidate: ProviderDispatchTarget,
+    context: ProviderDispatchContext,
+  ): Promise<Response>;
+  /**
    * Posts an opaque body to a candidate's own endpoint and returns the raw
    * upstream response.
    *
