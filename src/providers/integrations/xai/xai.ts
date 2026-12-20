@@ -119,6 +119,28 @@ export const XAI_IMAGE_MODELS: readonly ModelDefinition[] = [
   }),
 );
 
+/**
+ * xAI video-generation lineup, served by `POST /v1/videos/generations`
+ * (`https://api.x.ai/v1/videos/generations`). Same story as the image rows:
+ * discovery files them as chat models, so the native video surface found no
+ * `videoGeneration` candidate. The submit answers `{request_id}`, polled at
+ * `GET /v1/videos/{request_id}`.
+ */
+export const XAI_VIDEO_MODELS: readonly ModelDefinition[] = [
+  "grok-imagine-video",
+  "grok-imagine-video-1.5",
+  "grok-imagine-video-1.5-lite",
+].map((id) =>
+  defineModel({
+    id,
+    providerId: XAI_PROVIDER_ID,
+    endpoint: "/videos/generations",
+    serviceKind: "videoGeneration",
+    output: ["video"],
+    toolCall: false,
+  }),
+);
+
 const xaiConfig = withBearerAuthentication({
   provider_id: XAI_PROVIDER_ID,
   base_url: XAI_BASE_URL,
